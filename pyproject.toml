@@ -3,7 +3,7 @@ name = "always-on-agent"
 version = "0.1.0"
 description = "Always-on agent scaffold"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
     "anthropic>=0.40",
     "openai>=1.50",
