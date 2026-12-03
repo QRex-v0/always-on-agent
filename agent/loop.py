@@ -1,0 +1,207 @@
+"""Minimal agent loop: call the model, run its tool calls, repeat until done."""
+
+import json
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from agent.config import PROJECT_ROOT
+from agent.llm import LLM
+from agent.sandbox import Sandbox
+
+DEFAULT_RUNS_DIR = PROJECT_ROOT / "runs"
+MAX_TOOL_OUTPUT_CHARS = 10_000
+
+SYSTEM_PROMPT = """\
+You are a coding agent working inside a sandbox directory.
+Use the bash, read_file, and write_file tools to complete the user's task.
+File paths are relative to the sandbox root.
+When the task is done, reply with a short final answer and no tool calls."""
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "bash",
+        "description": "Run a shell command in the sandbox root. Returns exit code, stdout, and stderr.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"command": {"type": "string", "description": "Shell command to run."}},
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "read_file",
+        "description": "Read a UTF-8 text file inside the sandbox.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "Path relative to the sandbox root."}},
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "write_file",
+        "description": "Create or overwrite a UTF-8 text file inside the sandbox.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path relative to the sandbox root."},
+                "content": {"type": "string", "description": "Full file content."},
+            },
+            "required": ["path", "content"],
+        },
+    },
+]
+
+
+@dataclass(frozen=True)
+class RunResult:
+    run_id: str
+    final_answer: str
+    steps: int
+    stop_reason: str
+    input_tokens: int
+    output_tokens: int
+    wall_time_s: float
+    transcript_path: Path
+
+
+def run(
+    task: str,
+    sandbox: Sandbox,
+    llm: LLM,
+    max_steps: int = 20,
+    runs_dir: Path = DEFAULT_RUNS_DIR,
+) -> RunResult:
+    run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    transcript_path = runs_dir / f"{run_id}.jsonl"
+
+    messages: list[dict[str, Any]] = [{"role": "user", "content": task}]
+    total_in = total_out = 0
+    final_answer = ""
+    stop_reason = "max_steps"
+    steps = 0
+    started = time.perf_counter()
+
+    for step_no in range(1, max_steps + 1):
+        steps = step_no
+        call_started = time.perf_counter()
+        response = llm.complete(system=SYSTEM_PROMPT, messages=messages, tools=TOOLS)
+        latency_ms = _ms_since(call_started)
+        total_in += response.input_tokens
+        total_out += response.output_tokens
+
+        content = response.raw.content
+        texts = [block.text for block in content if block.type == "text"]
+        tool_calls = [block for block in content if block.type == "tool_use"]
+        messages.append({"role": "assistant", "content": [_block_to_param(b) for b in content]})
+
+        tool_results = [_run_tool(sandbox, call.id, call.name, call.input) for call in tool_calls]
+
+        _append_jsonl(
+            transcript_path,
+            {
+                "run_id": run_id,
+                "step_no": step_no,
+                "timestamp": datetime.now(UTC).isoformat(),
+                "model_output": {
+                    "stop_reason": response.raw.stop_reason,
+                    "text": texts,
+                    "tool_calls": [
+                        {"id": call.id, "name": call.name, "input": call.input} for call in tool_calls
+                    ],
+                },
+                "tool_results": tool_results,
+                "input_tokens": response.input_tokens,
+                "output_tokens": response.output_tokens,
+                "latency_ms": latency_ms,
+            },
+        )
+
+        if not tool_calls:
+            final_answer = "\n".join(texts)
+            stop_reason = response.raw.stop_reason or "end_turn"
+            break
+
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": result["tool_use_id"],
+                        "content": result["output"],
+                        "is_error": result["is_error"],
+                    }
+                    for result in tool_results
+                ],
+            }
+        )
+
+    return RunResult(
+        run_id=run_id,
+        final_answer=final_answer,
+        steps=steps,
+        stop_reason=stop_reason,
+        input_tokens=total_in,
+        output_tokens=total_out,
+        wall_time_s=time.perf_counter() - started,
+        transcript_path=transcript_path,
+    )
+
+
+def truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
+    """Keep the head and tail of `text` so the result is at most `limit` chars."""
+    if len(text) <= limit:
+        return text
+    keep = limit - 100  # room for the marker
+    head = keep // 2
+    tail = keep - head
+    marker = f"\n\n[... truncated {len(text) - keep} chars ...]\n\n"
+    return text[:head] + marker + text[-tail:]
+
+
+def _run_tool(sandbox: Sandbox, tool_use_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    started = time.perf_counter()
+    is_error = False
+    try:
+        if name == "bash":
+            result = sandbox.exec(args["command"])
+            output = f"exit_code: {result.exit_code}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        elif name == "read_file":
+            output = sandbox.read_file(args["path"])
+        elif name == "write_file":
+            sandbox.write_file(args["path"], args["content"])
+            output = f"wrote {len(args['content'])} chars to {args['path']}"
+        else:
+            output, is_error = f"unknown tool: {name}", True
+    except Exception as exc:  # noqa: BLE001 - any failure goes back to the model as a tool error
+        output, is_error = f"{type(exc).__name__}: {exc}", True
+
+    return {
+        "tool_use_id": tool_use_id,
+        "name": name,
+        "is_error": is_error,
+        # The API rejects empty tool_result content.
+        "output": truncate(output) or "(no output)",
+        "duration_ms": _ms_since(started),
+    }
+
+
+def _block_to_param(block: Any) -> dict[str, Any]:
+    if block.type == "text":
+        return {"type": "text", "text": block.text}
+    if block.type == "tool_use":
+        return {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
+    return block.model_dump(mode="json", exclude_none=True)
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _ms_since(start: float) -> int:
+    return round((time.perf_counter() - start) * 1000)

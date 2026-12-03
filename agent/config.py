@@ -33,3 +33,4 @@ ANTHROPIC_API_KEY: str | None = _get_str("ANTHROPIC_API_KEY")
 OPENAI_API_KEY: str | None = _get_str("OPENAI_API_KEY")
 OPENROUTER_API_KEY: str | None = _get_str("OPENROUTER_API_KEY")
 DAILY_BUDGET_USD: float = _get_float("DAILY_BUDGET_USD", 5.0)
+AGENT_MODEL: str = _get_str("AGENT_MODEL") or "claude-sonnet-5-5"
