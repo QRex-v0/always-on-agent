@@ -1,6 +1,7 @@
 """Sandboxes: where the agent runs commands and reads or writes files."""
 
 import os
+import signal
 import subprocess
 import time
 from collections.abc import Callable
@@ -12,9 +13,9 @@ from agent.config import PROJECT_ROOT
 
 DEFAULT_ROOT = PROJECT_ROOT / "workspace"
 
-# Substrings of environment variable names that are never passed to commands,
-# so the model can't read keys (e.g. by running `env`) that config.py loaded.
-_SECRET_ENV_MARKERS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD")
+# The only environment variables passed to commands. Everything else (including
+# the API keys config.py loads from .env) stays out of reach of the model.
+_ALLOWED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR")
 
 
 @dataclass(frozen=True)
@@ -60,27 +61,39 @@ class LocalSandbox:
             return ExecResult(exit_code=-1, stdout="", stderr="denied by user", duration_ms=0)
 
         start = time.perf_counter()
+        # A new session makes the shell the leader of its own process group, so a
+        # timeout can kill the shell and every child it spawned (e.g. both sides of
+        # `sleep 100 | cat`), not just /bin/sh.
+        proc = subprocess.Popen(
+            cmd,
+            shell=True,
+            cwd=self.root,
+            env=_scrubbed_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
         try:
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=self.root,
-                env=_scrubbed_env(),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-            )
-        except subprocess.TimeoutExpired as exc:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc.pid)
+            stdout, _ = proc.communicate()
             return ExecResult(
                 exit_code=-1,
-                stdout=_to_text(exc.stdout),
+                stdout=stdout,
                 stderr=f"timed out after {timeout_s}s",
                 duration_ms=_ms_since(start),
             )
-        return ExecResult(proc.returncode, proc.stdout, proc.stderr, _ms_since(start))
+        except BaseException:
+            # The group is outside our session, so Ctrl-C never reaches it.
+            _kill_process_group(proc.pid)
+            proc.wait()
+            raise
+        return ExecResult(proc.returncode, stdout, stderr, _ms_since(start))
 
     def read_file(self, path: str) -> str:
         return self._resolve(path).read_text(encoding="utf-8")
@@ -107,19 +120,14 @@ class LocalSandbox:
 
 
 def _scrubbed_env() -> dict[str, str]:
-    return {
-        name: value
-        for name, value in os.environ.items()
-        if not any(marker in name.upper() for marker in _SECRET_ENV_MARKERS)
-    }
+    return {name: os.environ[name] for name in _ALLOWED_ENV if name in os.environ}
 
 
-def _to_text(data: str | bytes | None) -> str:
-    if data is None:
-        return ""
-    if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return data
+def _kill_process_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # every process in the group already exited
 
 
 def _ms_since(start: float) -> int:

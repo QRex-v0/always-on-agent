@@ -1,3 +1,6 @@
+import subprocess
+import time
+
 import pytest
 
 from agent.sandbox import LocalSandbox, PathOutsideSandboxError
@@ -76,3 +79,31 @@ def test_exec_timeout(sandbox):
     result = sandbox.exec("sleep 5", timeout_s=1)
     assert result.exit_code == -1
     assert "timed out" in result.stderr
+
+def _sleep_30_pids() -> set[int]:
+    out = subprocess.run(["pgrep", "-f", "sleep 30"], capture_output=True, text=True).stdout
+    return {int(pid) for pid in out.split()}
+
+
+def test_exec_timeout_kills_whole_process_group(sandbox):
+    # Ignore unrelated `sleep 30` processes that were already running.
+    before = _sleep_30_pids()
+
+    started = time.monotonic()
+    result = sandbox.exec("sleep 30 | cat", timeout_s=1)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 3
+    assert result.exit_code == -1
+    assert result.stderr == "timed out after 1s"
+
+    time.sleep(0.5)
+    assert _sleep_30_pids() - before == set()
+
+
+def test_exec_env_is_allowlisted(sandbox, monkeypatch):
+    monkeypatch.setenv("SOME_UNLISTED_VAR", "visible?")
+    result = sandbox.exec("env")
+    names = {line.split("=", 1)[0] for line in result.stdout.splitlines() if "=" in line}
+    assert "PATH" in names
+    assert "SOME_UNLISTED_VAR" not in names
