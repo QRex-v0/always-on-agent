@@ -13,4 +13,5 @@ Parking lot for known gaps and ideas. Not being worked on now; pick items up del
 - **Real schema migrations.** Adopt numbered SQL files plus a `schema_migrations` table before the first real user data exists. Today `schema.sql` holds only `CREATE ... IF NOT EXISTS` statements, so a column change on an existing database needs a manual reset.
 - **Headless-browser wake experiment.** Measure "wake to browser ready" for stop/start vs pause/unpause with a headless browser in the container. This is where Firecracker memory snapshots should pay off.
 - **Compare implementations with Grok Bot and Muse:** where the agent loop runs, sandbox technology, state storage, wake triggers, and sleep strategy.
+- Reuse one HTTP client across events in the worker; check whether the first model call of each turn is slower (TLS setup).
 - **Architecture option: main agent with sub-agents.** A main conversation agent that delegates to sub-agents (as Grok Bot and Muse do). Decide whether and when to adopt it.

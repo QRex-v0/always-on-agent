@@ -2,7 +2,9 @@
 
 import hashlib
 import os
+import platform
 import re
+import shutil
 import signal
 import subprocess
 import time
@@ -38,6 +40,12 @@ class Sandbox(Protocol):
 
     def write_file(self, path: str, content: str) -> None: ...
 
+    def edit_file(self, path: str, old: str, new: str) -> str: ...
+
+    def environment(self) -> str:
+        """A short description of where commands run, for the system prompt."""
+        ...
+
 
 class PathOutsideSandboxError(ValueError):
     """A file path resolved to a location outside the sandbox root."""
@@ -60,6 +68,7 @@ class LocalSandbox:
         self.root.mkdir(parents=True, exist_ok=True)
         self.require_approval = require_approval
         self._input = input_fn
+        self._environment: str | None = None
 
     def exec(self, cmd: str, timeout_s: int = 60) -> ExecResult:
         if self.require_approval and not self._approve(cmd):
@@ -108,6 +117,14 @@ class LocalSandbox:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
 
+    def edit_file(self, path: str, old: str, new: str) -> str:
+        return _edit_confined(self.root, path, old, new)
+
+    def environment(self) -> str:
+        if self._environment is None:
+            self._environment = format_environment(_host_environment(self.root))
+        return self._environment
+
     def _approve(self, cmd: str) -> bool:
         print(f"\n[approval] command to run in {self.root}:\n  $ {cmd}")
         try:
@@ -123,6 +140,129 @@ def _confined(root: Path, path: str) -> Path:
     if not candidate.is_relative_to(root):
         raise PathOutsideSandboxError(f"path escapes sandbox root: {path}")
     return candidate
+
+
+class EditError(ValueError):
+    """edit_file could not make exactly one replacement."""
+
+
+def _edit_confined(root: Path, path: str, old: str, new: str) -> str:
+    if not old:
+        raise EditError("old text must not be empty; use write_file to create a file")
+    target = _confined(root, path)
+    text = target.read_text(encoding="utf-8")
+    count = text.count(old)
+    if count == 0:
+        raise EditError(f"old text not found in {path}; read the file and copy the text exactly, including whitespace")
+    if count > 1:
+        raise EditError(
+            f"old text found {count} times in {path}; include more surrounding context so it matches exactly once"
+        )
+    target.write_text(text.replace(old, new, 1), encoding="utf-8")
+    return f"edited {path}: replaced 1 occurrence"
+
+
+# Environment probe: what the model needs to know to pick working commands.
+PROBE_COMMAND = (
+    "cat /etc/os-release; uname -m; python3 --version; sed --version | head -1; which git curl node 2>/dev/null"
+)
+PROBED_TOOLS = ("git", "curl", "node")
+_KNOWN_ARCHES = {"x86_64", "amd64", "aarch64", "arm64", "armv7l", "i686", "riscv64", "ppc64le", "s390x"}
+
+
+@dataclass(frozen=True)
+class EnvironmentInfo:
+    os: str
+    arch: str
+    python: str  # version, or "" if python3 is missing
+    sed: str  # "GNU", "BSD", or "" if sed is missing
+    tools: tuple[str, ...]  # the PROBED_TOOLS found on PATH
+    network: bool
+    cwd: str
+
+
+def parse_probe(output: str) -> dict[str, object]:
+    """Pull OS, arch, Python version, sed flavor, and tools out of PROBE_COMMAND's output."""
+    os_name = arch = python = sed = ""
+    tools = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if line.startswith("PRETTY_NAME="):
+            os_name = line.split("=", 1)[1].strip().strip('"')
+        elif line in _KNOWN_ARCHES:
+            arch = line
+        elif line.startswith("Python "):
+            python = line.split()[1]
+        elif "sed" in line and "GNU" in line:
+            sed = "GNU"
+        elif line.startswith("/") and Path(line).name in PROBED_TOOLS:
+            tools.append(Path(line).name)
+    return {"os": os_name or "unknown Linux", "arch": arch or "unknown", "python": python, "sed": sed, "tools": tuple(tools)}
+
+
+def format_environment(info: EnvironmentInfo) -> str:
+    """The Environment block at the start of the system prompt. Keep it short and stable."""
+    sed = {
+        "GNU": "GNU (sed -i 's/a/b/' f edits in place)",
+        "BSD": "BSD (in-place edits need sed -i '' 's/a/b/' f)",
+    }.get(info.sed, "not installed")
+    missing = [tool for tool in PROBED_TOOLS if tool not in info.tools]
+    tools = ", ".join(info.tools) or "none"
+    if missing:
+        tools += f" (not installed: {', '.join(missing)})"
+    return "\n".join(
+        [
+            "Environment:",
+            f"- OS: {info.os}, {info.arch}",
+            f"- Python: {info.python or 'not installed'}",
+            f"- sed: {sed}",
+            f"- Tools: {tools}",
+            f"- Network: {'on' if info.network else 'off (no internet access)'}",
+            f"- Working directory: {info.cwd} (file tool paths are relative to it)",
+        ]
+    )
+
+
+def _host_environment(root: Path) -> EnvironmentInfo:
+    env = _scrubbed_env()
+    search_path = env.get("PATH")
+
+    def run(*argv: str) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, env=env, cwd=root, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    system = platform.system()
+    if system == "Darwin":
+        os_name = f"macOS {platform.mac_ver()[0]}".strip()
+    elif system == "Linux":
+        try:
+            os_name = platform.freedesktop_os_release().get("PRETTY_NAME", "Linux")
+        except OSError:
+            os_name = f"Linux {platform.release()}"
+    else:
+        os_name = f"{system} {platform.release()}".strip()
+
+    python_proc = run("python3", "--version")
+    python = ""
+    if python_proc and python_proc.returncode == 0:
+        python = (python_proc.stdout or python_proc.stderr).split()[-1]
+
+    sed = ""
+    if shutil.which("sed", path=search_path):
+        sed_proc = run("sed", "--version")
+        sed = "GNU" if sed_proc and sed_proc.returncode == 0 and "GNU" in sed_proc.stdout else "BSD"
+
+    return EnvironmentInfo(
+        os=os_name,
+        arch=platform.machine(),
+        python=python,
+        sed=sed,
+        tools=tuple(t for t in PROBED_TOOLS if shutil.which(t, path=search_path)),
+        network=True,
+        cwd=str(root),
+    )
 
 
 def _scrubbed_env() -> dict[str, str]:
@@ -190,6 +330,9 @@ class DockerSandbox:
         self.network = network or config.SANDBOX_NETWORK
         self.root = (Path(workspaces_dir) / slug).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        # Outside the workspace, so commands in the container can't read or change it.
+        self._probe_file = Path(workspaces_dir).resolve().parent / "sandbox_env" / f"{slug}.txt"
+        self._probe_output: str | None = None
 
     def exec(self, cmd: str, timeout_s: int = 60) -> ExecResult:
         argv = [
@@ -233,6 +376,20 @@ class DockerSandbox:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
 
+    def edit_file(self, path: str, old: str, new: str) -> str:
+        return _edit_confined(self.root, path, old, new)
+
+    def environment(self) -> str:
+        """Summary of the container, from the probe run when it was created."""
+        if self._probe_output is None and self._probe_file.exists():
+            self._probe_output = self._probe_file.read_text(encoding="utf-8")
+        if self._probe_output is None and self.status() == "running":
+            self._probe()
+        facts = parse_probe(self._probe_output or "")
+        return format_environment(
+            EnvironmentInfo(**facts, network=self.network != "none", cwd=CONTAINER_WORKDIR)  # type: ignore[arg-type]
+        )
+
     def status(self) -> str | None:
         """Docker's container state ('running', 'paused', 'exited', ...), or None if it doesn't exist."""
         proc = _docker("container", "inspect", "--format", "{{.State.Status}}", self.name, check=False)
@@ -274,6 +431,8 @@ class DockerSandbox:
     def remove(self) -> None:
         """Delete the container (the workspace directory on the host is kept)."""
         _docker("rm", "--force", self.name, check=False)
+        self._probe_file.unlink(missing_ok=True)
+        self._probe_output = None
 
     def _create(self) -> None:
         _docker(
@@ -289,6 +448,13 @@ class DockerSandbox:
             self.image,
             "sleep", "infinity",
         )
+        self._probe()
+
+    def _probe(self) -> None:
+        # `which` exits 1 when a tool is missing, so only the output matters.
+        self._probe_output = self.exec(PROBE_COMMAND, timeout_s=20).stdout
+        self._probe_file.parent.mkdir(parents=True, exist_ok=True)
+        self._probe_file.write_text(self._probe_output, encoding="utf-8")
 
 
 class DockerError(RuntimeError):

@@ -17,14 +17,18 @@ MAX_TOOL_OUTPUT_CHARS = 10_000
 
 SYSTEM_PROMPT = """\
 You are a coding agent working inside a sandbox directory.
-Use the bash, read_file, and write_file tools to complete the user's task.
+Use the bash, read_file, edit_file, and write_file tools to complete the user's task.
 File paths are relative to the sandbox root.
+To change part of a file, use edit_file; use write_file only for new files or full rewrites.
 When the task is done, reply with a short final answer and no tool calls."""
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "bash",
-        "description": "Run a shell command in the sandbox root. Returns exit code, stdout, and stderr.",
+        "description": (
+            "Run a shell command in the sandbox root. Returns exit code, stdout, and stderr. "
+            "To edit files, prefer edit_file over sed or shell redirection."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {"command": {"type": "string", "description": "Shell command to run."}},
@@ -41,8 +45,29 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "edit_file",
+        "description": (
+            "Replace one exact occurrence of `old` with `new` in an existing UTF-8 text file. "
+            "Preferred for small changes. `old` must match the file exactly, including whitespace "
+            "and indentation, and must appear exactly once; include surrounding lines to make it unique. "
+            "Fails without changing the file if `old` is missing or appears more than once."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path relative to the sandbox root."},
+                "old": {"type": "string", "description": "Exact text to replace; must appear exactly once."},
+                "new": {"type": "string", "description": "Replacement text."},
+            },
+            "required": ["path", "old", "new"],
+        },
+    },
+    {
         "name": "write_file",
-        "description": "Create or overwrite a UTF-8 text file inside the sandbox.",
+        "description": (
+            "Create a new UTF-8 text file, or replace an existing file's entire content. "
+            "Use only for new files or full rewrites; use edit_file for small changes."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
@@ -53,6 +78,12 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+def build_system_prompt(sandbox: Sandbox) -> str:
+    # The Environment block goes first: it is fixed per sandbox, so the prompt
+    # prefix stays identical across turns and can be served from the prompt cache.
+    return f"{sandbox.environment()}\n\n{SYSTEM_PROMPT}"
 
 
 @dataclass(frozen=True)
@@ -108,6 +139,7 @@ def run(
 
     messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": task}]
     first_new = len(messages) - 1
+    system = build_system_prompt(sandbox)
     total_in = total_out = 0
     final_answer = ""
     stop_reason = "max_steps"
@@ -119,7 +151,7 @@ def run(
         if observer:
             observer.on_step(step_no)
         call_started = time.perf_counter()
-        response = llm.complete(system=SYSTEM_PROMPT, messages=messages, tools=TOOLS)
+        response = llm.complete(system=system, messages=messages, tools=TOOLS)
         latency_ms = _ms_since(call_started)
         total_in += response.input_tokens
         total_out += response.output_tokens
@@ -229,6 +261,8 @@ def _run_tool(sandbox: Sandbox, tool_use_id: str, name: str, args: dict[str, Any
         elif name == "write_file":
             sandbox.write_file(args["path"], args["content"])
             output = f"wrote {len(args['content'])} chars to {args['path']}"
+        elif name == "edit_file":
+            output = sandbox.edit_file(args["path"], args["old"], args["new"])
         else:
             output, is_error = f"unknown tool: {name}", True
     except Exception as exc:  # noqa: BLE001 - any failure goes back to the model as a tool error

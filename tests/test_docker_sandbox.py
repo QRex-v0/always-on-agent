@@ -251,3 +251,39 @@ def test_worker_wakes_and_hibernates_conversation_container(tmp_path):
         finally:
             for sandbox in sandboxes[:1]:
                 sandbox.remove()
+
+
+@needs_docker
+def test_probe_runs_on_create_and_feeds_system_prompt(make_sandbox, tmp_path):
+    from agent.loop import run
+
+    sandbox = make_sandbox("probe")
+    assert sandbox.ensure_running().kind == "created"
+    block = sandbox.environment()
+    assert "- OS: Debian GNU/Linux" in block
+    assert "- sed: GNU" in block
+    assert "- Python: 3." in block
+    assert "- Network: off" in block
+    assert "- Working directory: /workspace" in block
+    assert len(block) < 600
+
+    # Kept outside the workspace, so the model can't see or change it.
+    assert sandbox._probe_file.exists()
+    assert not sandbox._probe_file.is_relative_to(sandbox.root)
+    assert ".env_probe" not in sandbox.exec("ls -A /workspace").stdout
+    # A new sandbox object for the same conversation reuses the stored probe.
+    again = DockerSandbox(sandbox.conversation_id, workspaces_dir=sandbox.root.parent)
+    assert again.environment() == block
+
+    llm = FakeLLM([make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn")])
+    run("hi", sandbox, llm, runs_dir=tmp_path / "runs")
+    assert llm.systems[0].startswith(block + "\n\n")
+
+
+@needs_docker
+def test_edit_file_in_docker_workspace(make_sandbox):
+    sandbox = make_sandbox("edit")
+    sandbox.ensure_running()
+    sandbox.write_file("f.txt", "hello world\n")
+    assert sandbox.edit_file("f.txt", "world", "there") == "edited f.txt: replaced 1 occurrence"
+    assert sandbox.exec("cat f.txt").stdout == "hello there\n"

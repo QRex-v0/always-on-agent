@@ -1,9 +1,17 @@
+import platform
 import subprocess
 import time
 
 import pytest
 
-from agent.sandbox import LocalSandbox, PathOutsideSandboxError
+from agent.sandbox import (
+    EditError,
+    EnvironmentInfo,
+    LocalSandbox,
+    PathOutsideSandboxError,
+    format_environment,
+    parse_probe,
+)
 
 
 @pytest.fixture
@@ -107,3 +115,98 @@ def test_exec_env_is_allowlisted(sandbox, monkeypatch):
     names = {line.split("=", 1)[0] for line in result.stdout.splitlines() if "=" in line}
     assert "PATH" in names
     assert "SOME_UNLISTED_VAR" not in names
+
+
+# edit_file
+def test_edit_file_replaces_single_occurrence(sandbox):
+    sandbox.write_file("app.py", "x = 1\ny = 2\n")
+    assert sandbox.edit_file("app.py", "y = 2", "y = 3") == "edited app.py: replaced 1 occurrence"
+    assert sandbox.read_file("app.py") == "x = 1\ny = 3\n"
+
+
+def test_edit_file_old_not_found(sandbox):
+    sandbox.write_file("app.py", "x = 1\n")
+    with pytest.raises(EditError, match="old text not found in app.py"):
+        sandbox.edit_file("app.py", "x = 2", "x = 3")
+    assert sandbox.read_file("app.py") == "x = 1\n"
+
+
+def test_edit_file_multiple_matches_reports_count(sandbox):
+    sandbox.write_file("app.py", "a = 0\na = 0\na = 0\n")
+    with pytest.raises(EditError, match="found 3 times in app.py; include more surrounding context"):
+        sandbox.edit_file("app.py", "a = 0", "a = 1")
+    assert sandbox.read_file("app.py") == "a = 0\na = 0\na = 0\n"
+
+
+def test_edit_file_rejects_empty_old(sandbox):
+    sandbox.write_file("app.py", "x\n")
+    with pytest.raises(EditError, match="must not be empty"):
+        sandbox.edit_file("app.py", "", "y")
+
+
+@pytest.mark.parametrize("path", ["../secret.txt", "sub/../../secret.txt"])
+def test_edit_file_path_traversal_rejected(sandbox, tmp_path, path):
+    (tmp_path / "secret.txt").write_text("top secret")
+    with pytest.raises(PathOutsideSandboxError):
+        sandbox.edit_file(path, "top", "no")
+    assert (tmp_path / "secret.txt").read_text() == "top secret"
+
+
+def test_edit_file_symlink_escape_rejected(sandbox, tmp_path):
+    (tmp_path / "secret.txt").write_text("top secret")
+    (sandbox.root / "link.txt").symlink_to(tmp_path / "secret.txt")
+    with pytest.raises(PathOutsideSandboxError):
+        sandbox.edit_file("link.txt", "top", "no")
+    assert (tmp_path / "secret.txt").read_text() == "top secret"
+
+
+# Environment block
+DEBIAN_PROBE = """\
+PRETTY_NAME="Debian GNU/Linux 13 (trixie)"
+NAME="Debian GNU/Linux"
+VERSION_ID="13"
+ID=debian
+aarch64
+Python 3.12.16
+sed (GNU sed) 4.9
+/usr/bin/git
+"""
+
+
+def test_parse_probe():
+    assert parse_probe(DEBIAN_PROBE) == {
+        "os": "Debian GNU/Linux 13 (trixie)",
+        "arch": "aarch64",
+        "python": "3.12.16",
+        "sed": "GNU",
+        "tools": ("git",),
+    }
+    assert parse_probe("") == {"os": "unknown Linux", "arch": "unknown", "python": "", "sed": "", "tools": ()}
+
+
+def test_environment_block_is_short_and_complete():
+    block = format_environment(
+        EnvironmentInfo(**parse_probe(DEBIAN_PROBE), network=False, cwd="/workspace")  # type: ignore[arg-type]
+    )
+    assert block.splitlines() == [
+        "Environment:",
+        "- OS: Debian GNU/Linux 13 (trixie), aarch64",
+        "- Python: 3.12.16",
+        "- sed: GNU (sed -i 's/a/b/' f edits in place)",
+        "- Tools: git (not installed: curl, node)",
+        "- Network: off (no internet access)",
+        "- Working directory: /workspace (file tool paths are relative to it)",
+    ]
+    assert len(block) < 600  # roughly 150 tokens at ~4 chars per token
+
+
+def test_local_environment_describes_host(sandbox):
+    block = sandbox.environment()
+    assert block.startswith("Environment:\n")
+    expected_os = "macOS" if platform.system() == "Darwin" else platform.system()
+    assert expected_os in block or "Linux" in block
+    assert platform.machine() in block
+    assert "- Network: on" in block
+    assert f"- Working directory: {sandbox.root} " in block
+    assert sandbox.environment() is block  # computed once
+    assert len(block) < 600

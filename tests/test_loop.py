@@ -6,8 +6,8 @@ from typing import Any
 from anthropic.types import Message, TextBlock, ToolUseBlock, Usage
 
 from agent.llm import AnthropicLLM, LLMResponse
-from agent.loop import MAX_TOOL_OUTPUT_CHARS, run, truncate
-from agent.sandbox import LocalSandbox
+from agent.loop import MAX_TOOL_OUTPUT_CHARS, SYSTEM_PROMPT, TOOLS, run, truncate
+from agent.sandbox import EnvironmentInfo, LocalSandbox, format_environment, parse_probe
 
 
 def make_message(*blocks: Any, stop_reason: str, usage: Usage) -> Message:
@@ -56,9 +56,11 @@ class FakeLLM:
     def __init__(self, responses: list[LLMResponse]) -> None:
         self._responses = list(responses)
         self.calls: list[list[dict[str, Any]]] = []
+        self.systems: list[str] = []
 
     def complete(self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse:
         self.calls.append(copy.deepcopy(messages))
+        self.systems.append(system)
         assert self._responses, "FakeLLM ran out of scripted responses"
         return self._responses.pop(0)
 
@@ -228,3 +230,81 @@ def test_tool_timing_excludes_approval_wait(tmp_path):
     assert tool_result["wall_ms"] >= 300
     assert tool_result["exec_ms"] < 200
     assert tool_result["exec_ms"] <= tool_result["wall_ms"]
+
+
+def test_edit_file_tool_success_and_errors_go_back_to_model(tmp_path):
+    sandbox = LocalSandbox(tmp_path / "ws", require_approval=False)
+    sandbox.write_file("cfg.txt", "debug = false\nlevel = 1\nlevel = 1\n")
+    llm = FakeLLM(
+        [
+            make_response(
+                ToolUseBlock(type="tool_use", id="toolu_1", name="edit_file",
+                             input={"path": "cfg.txt", "old": "debug = false", "new": "debug = true"}),
+                ToolUseBlock(type="tool_use", id="toolu_2", name="edit_file",
+                             input={"path": "cfg.txt", "old": "level = 1", "new": "level = 2"}),
+                ToolUseBlock(type="tool_use", id="toolu_3", name="edit_file",
+                             input={"path": "cfg.txt", "old": "verbose", "new": "quiet"}),
+                ToolUseBlock(type="tool_use", id="toolu_4", name="edit_file",
+                             input={"path": "../outside.txt", "old": "a", "new": "b"}),
+                stop_reason="tool_use",
+            ),
+            make_response(TextBlock(type="text", text="done"), stop_reason="end_turn"),
+        ]
+    )
+
+    run("edit config", sandbox, llm, runs_dir=tmp_path / "runs")
+
+    results = {r["tool_use_id"]: r for r in llm.calls[1][-1]["content"]}
+    assert results["toolu_1"]["is_error"] is False
+    assert results["toolu_1"]["content"] == "edited cfg.txt: replaced 1 occurrence"
+    assert results["toolu_2"]["is_error"] is True
+    assert "found 2 times in cfg.txt" in results["toolu_2"]["content"]
+    assert results["toolu_3"]["is_error"] is True
+    assert "EditError: old text not found in cfg.txt" in results["toolu_3"]["content"]
+    assert results["toolu_4"]["is_error"] is True
+    assert "PathOutsideSandboxError" in results["toolu_4"]["content"]
+    assert sandbox.read_file("cfg.txt") == "debug = true\nlevel = 1\nlevel = 1\n"
+
+
+def test_tool_descriptions_steer_small_edits_to_edit_file():
+    by_name = {tool["name"]: tool for tool in TOOLS}
+    assert set(by_name) == {"bash", "read_file", "edit_file", "write_file"}
+    assert by_name["edit_file"]["input_schema"]["required"] == ["path", "old", "new"]
+    assert "Preferred for small changes" in by_name["edit_file"]["description"]
+    assert "only for new files or full rewrites" in by_name["write_file"]["description"]
+    assert "prefer edit_file" in by_name["bash"]["description"]
+
+
+class ProbedSandbox(LocalSandbox):
+    """A local sandbox that reports a probed Debian container, as DockerSandbox would."""
+
+    def environment(self) -> str:
+        probe = 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\naarch64\nPython 3.12.16\nsed (GNU sed) 4.9\n'
+        return format_environment(
+            EnvironmentInfo(**parse_probe(probe), network=False, cwd="/workspace")  # type: ignore[arg-type]
+        )
+
+
+def test_environment_block_leads_the_system_prompt(tmp_path):
+    sandbox = ProbedSandbox(tmp_path / "ws", require_approval=False)
+    llm = FakeLLM(
+        [
+            make_response(bash_call("toolu_1", "true"), stop_reason="tool_use"),
+            make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn"),
+        ]
+    )
+
+    run("hi", sandbox, llm, runs_dir=tmp_path / "runs")
+
+    first, second = llm.systems
+    assert first.startswith("Environment:\n- OS: Debian GNU/Linux 13 (trixie), aarch64\n")
+    assert "- Network: off" in first and "- Working directory: /workspace" in first
+    assert first.endswith(SYSTEM_PROMPT)
+    assert second == first  # same prefix on every call, so it stays cacheable
+
+
+def test_local_sandbox_system_prompt_uses_host_environment(tmp_path):
+    sandbox = LocalSandbox(tmp_path / "ws", require_approval=False)
+    llm = FakeLLM([make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn")])
+    run("hi", sandbox, llm, runs_dir=tmp_path / "runs")
+    assert llm.systems[0].startswith(sandbox.environment() + "\n\n")

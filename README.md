@@ -35,6 +35,8 @@ uv run agent run "create hello.py that prints hello, then run it"
 `uv run python -m agent.cli "<task>"` still works; a bare task means `run`.
 
 - With the default local sandbox, the agent works in `./workspace`. File tools can't leave that folder, but shell commands are not isolated, so the CLI asks `y/N` before each command. Pass `--no-approval` to skip the prompts, or `--sandbox docker` to run commands in a container (see below).
+- Tools: `bash`, `read_file`, `edit_file` (replace one exact occurrence of a string; fails if it is missing or appears more than once), and `write_file` (new files or full rewrites).
+- The system prompt starts with a short Environment block: OS, architecture, Python version, sed flavor, whether git/curl/node are installed, network on/off, and the working directory. The Docker sandbox fills it from a probe run when the container is created and stores the result in `data/sandbox_env/<conversation_id>.txt`, outside the workspace.
 - `--max-steps N` caps the number of model calls (default 20).
 - The model comes from `AGENT_MODEL` (default `claude-sonnet-5-5`).
 - Each run writes one JSON line per step to `runs/<run_id>.jsonl`.
