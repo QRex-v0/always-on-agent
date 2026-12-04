@@ -424,12 +424,6 @@ def test_action_log_has_no_token_columns(conn):
     assert {"event_id", "step_no", "exec_ms", "wall_ms"} <= columns
 
 
-def test_schema_migrates_old_action_log_columns(conn):
-    conn.execute("ALTER TABLE action_log ADD COLUMN input_tokens INT, ADD COLUMN latency_ms INT")
-    db.apply_schema(conn)
-    test_action_log_has_no_token_columns(conn)
-
-
 # Sandbox lifecycle in the worker (no Docker needed)
 class LifecycleSandbox(LocalSandbox):
     def __init__(self, root, fail_wake: bool = False) -> None:
@@ -582,73 +576,3 @@ def test_cli_enqueue_worker_once_and_show(conn, tmp_path, monkeypatch, capsys):
     assert "event total: in=10 out=5 cache_write=0 cache_read=0" in out
     assert "conversation total: in=10 out=5 cache_write=0 cache_read=0" in out
     assert "enqueue->claim: " in out and "sandbox wake: n/a" in out
-
-
-def test_cli_thread_flag_is_a_hidden_deprecated_alias(conn, monkeypatch, capsys):
-    from agent import cli
-
-    monkeypatch.setattr(config, "DATABASE_URL", config.TEST_DATABASE_URL)
-
-    assert cli.main(["enqueue", "--thread", "old-flag", "hi"]) == 0
-    captured = capsys.readouterr()
-    assert "enqueued event 1 on conversation old-flag" in captured.out
-    assert "--thread is deprecated; use --conversation" in captured.err
-    assert db.conversation_events(conn, "old-flag")[0]["payload"] == "hi"
-
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["enqueue", "--help"])
-    assert exc.value.code == 0
-    help_text = capsys.readouterr().out
-    assert "--conversation" in help_text
-    assert "--thread" not in help_text
-
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["show"])
-    assert exc.value.code == 2
-    assert "required: --conversation" in capsys.readouterr().err
-
-
-def test_schema_renames_thread_columns_in_old_database(conn):
-    conn.execute("DROP TABLE llm_calls, action_log, messages, events CASCADE")
-    # The Stage 3 layout, before thread_id was renamed.
-    conn.execute(
-        """
-        CREATE TABLE events (
-            id BIGSERIAL PRIMARY KEY, thread_id TEXT NOT NULL, payload TEXT NOT NULL,
-            status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'failed')),
-            lease_until TIMESTAMPTZ, attempts INT NOT NULL DEFAULT 0,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ, error TEXT);
-        CREATE INDEX events_open_idx ON events (id) WHERE status IN ('pending', 'running');
-        CREATE INDEX events_open_thread_idx ON events (thread_id, id) WHERE status IN ('pending', 'running');
-        CREATE TABLE messages (
-            id BIGSERIAL PRIMARY KEY, thread_id TEXT NOT NULL, seq INT NOT NULL, role TEXT NOT NULL,
-            content JSONB NOT NULL, event_id BIGINT REFERENCES events(id),
-            created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (thread_id, seq));
-        INSERT INTO events (thread_id, payload, status) VALUES ('old', 'hello', 'done');
-        INSERT INTO messages (thread_id, seq, role, content, event_id) VALUES ('old', 0, 'user', '"hello"', 1);
-        """
-    )
-
-    db.apply_schema(conn)
-    db.apply_schema(conn)  # idempotent once renamed
-
-    columns = {
-        (r["table_name"], r["column_name"])
-        for r in conn.execute(
-            "SELECT table_name, column_name FROM information_schema.columns "
-            "WHERE table_schema = current_schema() AND table_name IN ('events', 'messages')"
-        ).fetchall()
-    }
-    assert ("events", "conversation_id") in columns and ("messages", "conversation_id") in columns
-    assert not any(column == "thread_id" for _, column in columns)
-    names = {
-        r["name"]
-        for r in conn.execute(
-            "SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema() "
-            "UNION SELECT conname FROM pg_constraint WHERE connamespace = current_schema()::regnamespace"
-        ).fetchall()
-    }
-    assert {"events_open_conversation_idx", "messages_conversation_id_seq_key"} <= names
-    assert not any("thread" in name for name in names)
-    assert db.load_history(conn, "old") == [{"role": "user", "content": "hello"}]
-    assert db.conversation_events(conn, "old")[0]["payload"] == "hello"

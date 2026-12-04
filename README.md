@@ -43,7 +43,7 @@ uv run agent run "create hello.py that prints hello, then run it"
 
 All state lives in PostgreSQL, so the worker can exit between events. One event is one agent turn on a conversation.
 
-Set `DATABASE_URL` (default `postgresql:///always_on_agent`). The schema in `agent/schema.sql` is applied automatically by every command. Databases created before the thread-to-conversation rename are migrated in place (`thread_id` becomes `conversation_id`), and `--thread` still works as a deprecated alias for `--conversation`.
+Set `DATABASE_URL` (default `postgresql:///always_on_agent`). The schema in `agent/schema.sql` is applied automatically by every command.
 
 ```sh
 uv run agent enqueue --conversation demo "create hello.py that prints hello"

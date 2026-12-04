@@ -5,8 +5,6 @@
     agent worker --once | --loop [--sandbox ...]     process queued events
     agent show --conversation <id>                   print a conversation's history and action log
 
-`--thread` is still accepted as a deprecated alias for `--conversation`.
-
 `uv run python -m agent.cli ...` works too. A bare task (no subcommand) means `run`.
 """
 
@@ -37,12 +35,10 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Run the agent once on a task (no database).")
     p_run.add_argument("task", help="What the agent should do.")
     _add_agent_options(p_run, default_sandbox="local")
-    _add_conversation_option(
-        p_run, required=False, default="run", help="Conversation whose Docker sandbox to use (default: run)."
-    )
+    p_run.add_argument("--conversation", default="run", help="Conversation whose Docker sandbox to use (default: run).")
 
     p_enqueue = sub.add_parser("enqueue", help="Queue an event for a conversation.")
-    _add_conversation_option(p_enqueue, required=True, default=None, help="Conversation ID.")
+    p_enqueue.add_argument("--conversation", required=True, help="Conversation ID.")
     p_enqueue.add_argument("text", help="Event payload, given to the agent as a user message.")
 
     p_worker = sub.add_parser("worker", help="Process queued events, one turn per event.")
@@ -53,27 +49,10 @@ def main(argv: list[str] | None = None) -> int:
     _add_agent_options(p_worker, default_sandbox="docker")
 
     p_show = sub.add_parser("show", help="Print a conversation's history and action log.")
-    _add_conversation_option(p_show, required=True, default=None, help="Conversation ID.")
+    p_show.add_argument("--conversation", required=True, help="Conversation ID.")
 
     args = parser.parse_args(argv)
-    if getattr(args, "conversation_required", False) and not args.conversation:
-        parser.error(f"{args.command}: the following arguments are required: --conversation")
     return {"run": _cmd_run, "enqueue": _cmd_enqueue, "worker": _cmd_worker, "show": _cmd_show}[args.command](args)
-
-
-class _DeprecatedAlias(argparse.Action):
-    """A hidden old spelling of an option: stores into the new option's dest and warns."""
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        print(f"warning: {option_string} is deprecated; use --conversation", file=sys.stderr)
-        setattr(namespace, self.dest, values)
-
-
-def _add_conversation_option(p: argparse.ArgumentParser, *, required: bool, default: str | None, help: str) -> None:
-    # Not argparse-required, so the hidden --thread alias can satisfy it; main() checks instead.
-    p.add_argument("--conversation", default=default, help=help)
-    p.add_argument("--thread", dest="conversation", action=_DeprecatedAlias, help=argparse.SUPPRESS)
-    p.set_defaults(conversation_required=required)
 
 
 def _add_agent_options(p: argparse.ArgumentParser, default_sandbox: str) -> None:
