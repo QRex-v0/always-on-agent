@@ -72,6 +72,7 @@ class RunResult:
 @dataclass(frozen=True)
 class StepInfo:
     step_no: int
+    model: str
     model_output: dict[str, Any]
     input_tokens: int
     output_tokens: int
@@ -84,6 +85,8 @@ class TurnObserver(Protocol):
     """Hooks for durable bookkeeping. An exception from any hook aborts the run."""
 
     def on_step(self, step_no: int) -> None: ...
+
+    def after_model_call(self, step: StepInfo) -> None: ...
 
     def before_tool(self, step: StepInfo, tool_use_id: str, name: str, args: dict[str, Any]) -> None: ...
 
@@ -128,6 +131,7 @@ def run(
 
         step = StepInfo(
             step_no=step_no,
+            model=response.raw.model,
             model_output={
                 "stop_reason": response.raw.stop_reason,
                 "text": texts,
@@ -139,6 +143,8 @@ def run(
             cache_read_input_tokens=response.cache_read_input_tokens,
             latency_ms=latency_ms,
         )
+        if observer:
+            observer.after_model_call(step)
         tool_results = []
         for call in tool_calls:
             if observer:

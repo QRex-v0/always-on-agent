@@ -18,7 +18,8 @@ POLL_INTERVAL_S = 30.0
 
 
 class ActionLogObserver:
-    """Records every tool call in action_log (intent before, result after) and keeps the lease alive."""
+    """Records every model call in llm_calls, every tool call in action_log
+    (intent before, result after), and keeps the lease alive."""
 
     def __init__(self, conn: psycopg.Connection, event: dict[str, Any], lease_s: float) -> None:
         self._conn = conn
@@ -28,6 +29,20 @@ class ActionLogObserver:
 
     def on_step(self, step_no: int) -> None:
         db.renew_lease(self._conn, self._event, self._lease_s)
+
+    def after_model_call(self, step: StepInfo) -> None:
+        db.log_llm_call(
+            self._conn,
+            event_id=self._event["id"],
+            step_no=step.step_no,
+            model=step.model,
+            stop_reason=step.model_output["stop_reason"],
+            input_tokens=step.input_tokens,
+            output_tokens=step.output_tokens,
+            cache_creation_input_tokens=step.cache_creation_input_tokens,
+            cache_read_input_tokens=step.cache_read_input_tokens,
+            latency_ms=step.latency_ms,
+        )
 
     def before_tool(self, step: StepInfo, tool_use_id: str, name: str, args: dict[str, Any]) -> None:
         db.renew_lease(self._conn, self._event, self._lease_s)
@@ -40,11 +55,6 @@ class ActionLogObserver:
             args=args,
             model_output=step.model_output,
             idem_key=f"{self._event['id']}:{step.step_no}:{tool_use_id}",
-            input_tokens=step.input_tokens,
-            output_tokens=step.output_tokens,
-            cache_creation_input_tokens=step.cache_creation_input_tokens,
-            cache_read_input_tokens=step.cache_read_input_tokens,
-            latency_ms=step.latency_ms,
         )
 
     def after_tool(self, step: StepInfo, result: dict[str, Any]) -> None:

@@ -173,27 +173,45 @@ def log_intent(
     args: dict[str, Any],
     model_output: dict[str, Any],
     idem_key: str,
+) -> int:
+    with conn.transaction():
+        row = conn.execute(
+            """
+            INSERT INTO action_log (event_id, step_no, kind, tool, args, model_output, status, idem_key)
+            VALUES (%s, %s, %s, %s, %s, %s, 'intent', %s)
+            RETURNING id
+            """,
+            (event_id, step_no, kind, tool, Jsonb(args), Jsonb(model_output), idem_key),
+        ).fetchone()
+    return row["id"]
+
+
+def log_llm_call(
+    conn: psycopg.Connection,
+    *,
+    event_id: int,
+    step_no: int,
+    model: str,
+    stop_reason: str | None,
     input_tokens: int,
     output_tokens: int,
     cache_creation_input_tokens: int,
     cache_read_input_tokens: int,
     latency_ms: int,
-) -> int:
+) -> None:
+    # Committed on its own, outside the turn's message transaction, so failed attempts still show their cost.
     with conn.transaction():
-        row = conn.execute(
+        conn.execute(
             """
-            INSERT INTO action_log (event_id, step_no, kind, tool, args, model_output, status, idem_key,
-                                    input_tokens, output_tokens, cache_creation_input_tokens,
-                                    cache_read_input_tokens, latency_ms)
-            VALUES (%s, %s, %s, %s, %s, %s, 'intent', %s, %s, %s, %s, %s, %s)
-            RETURNING id
+            INSERT INTO llm_calls (event_id, step_no, model, stop_reason, input_tokens, output_tokens,
+                                   cache_creation_input_tokens, cache_read_input_tokens, latency_ms)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
-                event_id, step_no, kind, tool, Jsonb(args), Jsonb(model_output), idem_key,
-                input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, latency_ms,
+                event_id, step_no, model, stop_reason, input_tokens, output_tokens,
+                cache_creation_input_tokens, cache_read_input_tokens, latency_ms,
             ),
-        ).fetchone()
-    return row["id"]
+        )
 
 
 def log_result(
@@ -225,3 +243,35 @@ def thread_actions(conn: psycopg.Connection, thread_id: str) -> list[dict[str, A
         """,
         (thread_id,),
     ).fetchall()
+
+
+def thread_llm_calls(conn: psycopg.Connection, thread_id: str) -> list[dict[str, Any]]:
+    return conn.execute(
+        """
+        SELECT c.* FROM llm_calls c JOIN events e ON e.id = c.event_id
+         WHERE e.thread_id = %s ORDER BY c.id
+        """,
+        (thread_id,),
+    ).fetchall()
+
+
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def sum_tokens(calls: list[dict[str, Any]]) -> dict[str, int]:
+    return {field: sum(call[field] or 0 for call in calls) for field in TOKEN_FIELDS}
+
+
+def thread_token_totals(conn: psycopg.Connection, thread_id: str) -> dict[str, int]:
+    row = conn.execute(
+        """
+        SELECT coalesce(sum(c.input_tokens), 0)                AS input_tokens,
+               coalesce(sum(c.output_tokens), 0)               AS output_tokens,
+               coalesce(sum(c.cache_creation_input_tokens), 0) AS cache_creation_input_tokens,
+               coalesce(sum(c.cache_read_input_tokens), 0)     AS cache_read_input_tokens
+          FROM llm_calls c JOIN events e ON e.id = c.event_id
+         WHERE e.thread_id = %s
+        """,
+        (thread_id,),
+    ).fetchone()
+    return {field: int(row[field]) for field in TOKEN_FIELDS}

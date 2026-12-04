@@ -126,6 +126,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
         events = db.thread_events(conn, args.thread)
         messages = db.thread_messages(conn, args.thread)
         actions = db.thread_actions(conn, args.thread)
+        calls = db.thread_llm_calls(conn, args.thread)
+        totals = db.thread_token_totals(conn, args.thread)
 
     print(f"=== Thread {args.thread}: {len(events)} event(s) ===")
     for e in events:
@@ -142,12 +144,32 @@ def _cmd_show(args: argparse.Namespace) -> int:
     for a in actions:
         print(
             f"#{a['id']} event {a['event_id']} step {a['step_no']} {a['kind']}:{a['tool']} {a['status']} "
-            f"exec_ms={a['exec_ms']} wall_ms={a['wall_ms']} latency_ms={a['latency_ms']} "
-            f"tokens={a['input_tokens']}/{a['output_tokens']}"
+            f"exec_ms={a['exec_ms']} wall_ms={a['wall_ms']}"
         )
         print(f"    args:   {_short(json.dumps(a['args'], ensure_ascii=False))}")
         print(f"    result: {_short(a['result'] or '')}")
+
+    print(f"\n=== Model calls ({len(calls)}) ===")
+    for e in events:
+        event_calls = [c for c in calls if c["event_id"] == e["id"]]
+        if not event_calls:
+            continue
+        print(f"event {e['id']}:")
+        for c in event_calls:
+            print(
+                f"  step {c['step_no']} {c['model']} stop={c['stop_reason']} latency_ms={c['latency_ms']} "
+                f"{_format_tokens(c)}"
+            )
+        print(f"  event total: {_format_tokens(db.sum_tokens(event_calls))}")
+    print(f"\nthread total: {_format_tokens(totals)}")
     return 0
+
+
+def _format_tokens(t: dict[str, Any]) -> str:
+    return (
+        f"in={t['input_tokens'] or 0} out={t['output_tokens'] or 0} "
+        f"cache_write={t['cache_creation_input_tokens'] or 0} cache_read={t['cache_read_input_tokens'] or 0}"
+    )
 
 
 def _render_content(content: Any) -> str:

@@ -39,14 +39,35 @@ CREATE TABLE IF NOT EXISTS action_log (
     status                      TEXT CHECK (status IN ('intent', 'done', 'failed')),
     result                      TEXT,
     idem_key                    TEXT UNIQUE,
-    input_tokens                INT,
-    output_tokens               INT,
-    cache_creation_input_tokens INT,
-    cache_read_input_tokens     INT,
-    latency_ms                  INT,
     exec_ms                     INT,
     wall_ms                     INT,
     created_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Token and latency figures moved to llm_calls (one row per model call); a step
+-- with several tool calls used to copy them onto every action_log row.
+ALTER TABLE action_log
+    DROP COLUMN IF EXISTS input_tokens,
+    DROP COLUMN IF EXISTS output_tokens,
+    DROP COLUMN IF EXISTS cache_creation_input_tokens,
+    DROP COLUMN IF EXISTS cache_read_input_tokens,
+    DROP COLUMN IF EXISTS latency_ms;
+
 CREATE INDEX IF NOT EXISTS action_log_event_idx ON action_log (event_id);
+
+-- One row per model call, including the final end_turn call. Join to action_log on (event_id, step_no).
+CREATE TABLE IF NOT EXISTS llm_calls (
+    id                          BIGSERIAL PRIMARY KEY,
+    event_id                    BIGINT REFERENCES events(id),
+    step_no                     INT,
+    model                       TEXT,
+    stop_reason                 TEXT,
+    input_tokens                INT,
+    output_tokens               INT,
+    cache_creation_input_tokens INT,
+    cache_read_input_tokens     INT,
+    latency_ms                  INT,
+    created_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS llm_calls_event_idx ON llm_calls (event_id);

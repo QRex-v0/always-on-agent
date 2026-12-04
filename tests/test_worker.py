@@ -19,7 +19,7 @@ from test_loop import FakeLLM, bash_call, make_response
 def conn():
     with db.connect(config.TEST_DATABASE_URL) as c:
         db.apply_schema(c)
-        c.execute("TRUNCATE action_log, messages, events RESTART IDENTITY CASCADE")
+        c.execute("TRUNCATE llm_calls, action_log, messages, events RESTART IDENTITY CASCADE")
         yield c
 
 
@@ -108,8 +108,6 @@ def test_tool_calls_are_logged_intent_before_execution(conn, tmp_path):
     assert "hi" in row["result"]
     assert row["exec_ms"] is not None and row["wall_ms"] is not None
     assert row["exec_ms"] <= row["wall_ms"]
-    assert (row["input_tokens"], row["output_tokens"]) == (10, 5)
-    assert row["latency_ms"] is not None
 
 
 def test_action_log_exec_ms_excludes_approval_wait(conn, tmp_path):
@@ -191,7 +189,7 @@ def test_expired_lease_on_last_attempt_is_marked_failed(conn):
 def test_concurrent_claims_take_each_event_exactly_once():
     with db.connect(config.TEST_DATABASE_URL) as setup:
         db.apply_schema(setup)
-        setup.execute("TRUNCATE action_log, messages, events RESTART IDENTITY CASCADE")
+        setup.execute("TRUNCATE llm_calls, action_log, messages, events RESTART IDENTITY CASCADE")
         event_ids = {db.enqueue(setup, f"thread-{i}", f"event {i}") for i in range(20)}
 
     barrier = threading.Barrier(2)
@@ -316,6 +314,122 @@ def _wait_for(predicate, timeout_s: float = 5.0) -> None:
         time.sleep(0.05)
 
 
+# Cost accounting: one llm_calls row per model call
+def test_every_model_call_is_recorded_including_the_final_one(conn, sandbox, tmp_path):
+    event_id = db.enqueue(conn, "t1", "two steps")
+    llm = FakeLLM(
+        [
+            make_response(bash_call("toolu_1", "true"), stop_reason="tool_use", input_tokens=100, output_tokens=10),
+            make_response(bash_call("toolu_2", "true"), stop_reason="tool_use", input_tokens=200, output_tokens=20),
+            make_response(
+                TextBlock(type="text", text="done"),
+                stop_reason="end_turn",
+                input_tokens=300,
+                output_tokens=30,
+                cache_read_input_tokens=250,
+            ),
+        ]
+    )
+    process_one(conn, sandbox, llm, runs_dir=tmp_path)
+
+    calls = db.thread_llm_calls(conn, "t1")
+    assert [(c["event_id"], c["step_no"], c["stop_reason"]) for c in calls] == [
+        (event_id, 1, "tool_use"),
+        (event_id, 2, "tool_use"),
+        (event_id, 3, "end_turn"),
+    ]
+    assert [c["input_tokens"] for c in calls] == [100, 200, 300]
+    assert calls[2]["cache_read_input_tokens"] == 250
+    assert {c["model"] for c in calls} == {"fake-model"}
+    assert all(c["latency_ms"] is not None for c in calls)
+    assert db.thread_token_totals(conn, "t1") == {
+        "input_tokens": 600,
+        "output_tokens": 60,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 250,
+    }
+
+
+def test_step_with_two_tool_calls_is_counted_once(conn, sandbox, tmp_path):
+    event_id = db.enqueue(conn, "t1", "two tools at once")
+    llm = FakeLLM(
+        [
+            make_response(
+                bash_call("toolu_1", "echo a"),
+                bash_call("toolu_2", "echo b"),
+                stop_reason="tool_use",
+                input_tokens=100,
+                output_tokens=10,
+            ),
+            make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn", input_tokens=7, output_tokens=3),
+        ]
+    )
+    process_one(conn, sandbox, llm, runs_dir=tmp_path)
+
+    actions = db.thread_actions(conn, "t1")
+    assert [(a["step_no"], a["idem_key"]) for a in actions] == [
+        (1, f"{event_id}:1:toolu_1"),
+        (1, f"{event_id}:1:toolu_2"),
+    ]
+    step_one_calls = [c for c in db.thread_llm_calls(conn, "t1") if c["step_no"] == 1]
+    assert len(step_one_calls) == 1
+    totals = db.thread_token_totals(conn, "t1")
+    assert (totals["input_tokens"], totals["output_tokens"]) == (107, 13)
+
+    # Joining on (event_id, step_no) attributes the step's cost to its tool calls without copying it.
+    joined = conn.execute(
+        """
+        SELECT a.idem_key, c.input_tokens FROM action_log a
+          JOIN llm_calls c ON c.event_id = a.event_id AND c.step_no = a.step_no
+         ORDER BY a.id
+        """
+    ).fetchall()
+    assert [r["input_tokens"] for r in joined] == [100, 100]
+
+
+def test_failed_turn_still_records_its_model_calls(conn, sandbox, tmp_path):
+    class RaisesOnThirdCall(FakeLLM):
+        def complete(self, system, messages, tools):
+            if len(self.calls) == 2:
+                raise RuntimeError("connection reset")
+            return super().complete(system, messages, tools)
+
+    event_id = db.enqueue(conn, "t1", "will fail")
+    llm = RaisesOnThirdCall(
+        [
+            make_response(bash_call("toolu_1", "true"), stop_reason="tool_use", input_tokens=40),
+            make_response(bash_call("toolu_2", "true"), stop_reason="tool_use", input_tokens=60),
+        ]
+    )
+    process_one(conn, sandbox, llm, runs_dir=tmp_path)
+
+    assert event_row(conn, event_id)["status"] == "pending"
+    assert db.thread_messages(conn, "t1") == []
+    calls = db.thread_llm_calls(conn, "t1")
+    assert [(c["event_id"], c["step_no"], c["input_tokens"]) for c in calls] == [
+        (event_id, 1, 40),
+        (event_id, 2, 60),
+    ]
+    assert db.thread_token_totals(conn, "t1")["input_tokens"] == 100
+
+
+def test_action_log_has_no_token_columns(conn):
+    columns = {
+        r["column_name"]
+        for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'action_log'"
+        ).fetchall()
+    }
+    assert columns.isdisjoint(set(db.TOKEN_FIELDS) | {"latency_ms"})
+    assert {"event_id", "step_no", "exec_ms", "wall_ms"} <= columns
+
+
+def test_schema_migrates_old_action_log_columns(conn):
+    conn.execute("ALTER TABLE action_log ADD COLUMN input_tokens INT, ADD COLUMN latency_ms INT")
+    db.apply_schema(conn)
+    test_action_log_has_no_token_columns(conn)
+
+
 # Retry after a failure mid-turn
 def test_failed_turn_leaves_no_messages_and_retry_is_clean(conn, sandbox, tmp_path):
     class RaisesOnSecondCall(FakeLLM):
@@ -398,3 +512,7 @@ def test_cli_enqueue_worker_once_and_show(conn, tmp_path, monkeypatch, capsys):
     assert "event 1: done, attempts=1" in out
     assert "[0] user (event 1): ping" in out
     assert "[1] assistant (event 1): pong" in out
+    assert "=== Model calls (1) ===" in out
+    assert "step 1 fake-model stop=end_turn" in out
+    assert "event total: in=10 out=5 cache_write=0 cache_read=0" in out
+    assert "thread total: in=10 out=5 cache_write=0 cache_read=0" in out
