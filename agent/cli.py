@@ -1,23 +1,65 @@
-"""Command-line entry point: uv run python -m agent.cli "<task>" [--no-approval]"""
+"""Command-line entry point.
+
+    agent run "<task>" [--no-approval]          one-off task, no database
+    agent enqueue --thread <id> "<text>"        queue an event for a thread
+    agent worker --once | --loop                process queued events
+    agent show --thread <id>                    print a thread's history and action log
+
+`uv run python -m agent.cli ...` works too. A bare task (no subcommand) means `run`.
+"""
 
 import argparse
+import json
+import logging
 import sys
+from typing import Any
 
 import anthropic
 
-from agent import config
+from agent import config, db
 from agent.llm import AnthropicLLM
 from agent.loop import run
 from agent.sandbox import LocalSandbox
 
+COMMANDS = ("run", "enqueue", "worker", "show")
+
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m agent.cli", description="Run the agent on a task.")
-    parser.add_argument("task", help="What the agent should do.")
-    parser.add_argument("--no-approval", action="store_true", help="Run shell commands without asking first.")
-    parser.add_argument("--max-steps", type=int, default=20, help="Maximum model calls (default: 20).")
-    args = parser.parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
+        argv.insert(0, "run")
 
+    parser = argparse.ArgumentParser(prog="agent", description="Always-on coding agent.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Run the agent once on a task (no database).")
+    p_run.add_argument("task", help="What the agent should do.")
+    _add_agent_options(p_run)
+
+    p_enqueue = sub.add_parser("enqueue", help="Queue an event for a thread.")
+    p_enqueue.add_argument("--thread", required=True, help="Thread ID.")
+    p_enqueue.add_argument("text", help="Event payload, given to the agent as a user message.")
+
+    p_worker = sub.add_parser("worker", help="Process queued events, one turn per event.")
+    mode = p_worker.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--once", action="store_true", help="Process one event, then exit.")
+    mode.add_argument("--loop", action="store_true", help="Wait for events forever (LISTEN/NOTIFY).")
+    p_worker.add_argument("--lease", type=float, default=db.DEFAULT_LEASE_S, help="Lease length in seconds.")
+    _add_agent_options(p_worker)
+
+    p_show = sub.add_parser("show", help="Print a thread's history and action log.")
+    p_show.add_argument("--thread", required=True, help="Thread ID.")
+
+    args = parser.parse_args(argv)
+    return {"run": _cmd_run, "enqueue": _cmd_enqueue, "worker": _cmd_worker, "show": _cmd_show}[args.command](args)
+
+
+def _add_agent_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--no-approval", action="store_true", help="Run shell commands without asking first.")
+    p.add_argument("--max-steps", type=int, default=20, help="Maximum model calls per turn (default: 20).")
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
     if not config.ANTHROPIC_API_KEY:
         print("ANTHROPIC_API_KEY is not set. Add it to .env.", file=sys.stderr)
         return 1
@@ -41,6 +83,93 @@ def main(argv: list[str] | None = None) -> int:
     print(f"wall time:   {result.wall_time_s:.1f}s")
     print(f"transcript:  {result.transcript_path}")
     return 0
+
+
+def _cmd_enqueue(args: argparse.Namespace) -> int:
+    with db.connect() as conn:
+        db.apply_schema(conn)
+        event_id = db.enqueue(conn, args.thread, args.text)
+    print(f"enqueued event {event_id} on thread {args.thread}")
+    return 0
+
+
+def _cmd_worker(args: argparse.Namespace) -> int:
+    # Imported here so `agent run` works without the database layer.
+    from agent import worker
+
+    if not config.ANTHROPIC_API_KEY:
+        print("ANTHROPIC_API_KEY is not set. Add it to .env.", file=sys.stderr)
+        return 1
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    sandbox = LocalSandbox(require_approval=not args.no_approval)
+    llm = AnthropicLLM()
+    options: dict[str, Any] = {"lease_s": args.lease, "max_steps": args.max_steps}
+    with db.connect() as conn:
+        db.apply_schema(conn)
+        if args.once:
+            event = worker.process_one(conn, sandbox, llm, **options)
+            if event is None:
+                print("no event to process")
+            return 0
+        with db.connect(autocommit=True) as listen_conn:
+            try:
+                worker.run_forever(conn, listen_conn, sandbox, llm, **options)
+            except KeyboardInterrupt:
+                return 130
+    return 0
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    with db.connect() as conn:
+        db.apply_schema(conn)
+        events = db.thread_events(conn, args.thread)
+        messages = db.thread_messages(conn, args.thread)
+        actions = db.thread_actions(conn, args.thread)
+
+    print(f"=== Thread {args.thread}: {len(events)} event(s) ===")
+    for e in events:
+        line = f"event {e['id']}: {e['status']}, attempts={e['attempts']}, payload={_short(e['payload'])}"
+        if e["error"]:
+            line += f", error={_short(e['error'])}"
+        print(line)
+
+    print(f"\n=== Messages ({len(messages)}) ===")
+    for m in messages:
+        print(f"[{m['seq']}] {m['role']} (event {m['event_id']}): {_render_content(m['content'])}")
+
+    print(f"\n=== Action log ({len(actions)}) ===")
+    for a in actions:
+        print(
+            f"#{a['id']} event {a['event_id']} step {a['step_no']} {a['kind']}:{a['tool']} {a['status']} "
+            f"exec_ms={a['exec_ms']} wall_ms={a['wall_ms']} latency_ms={a['latency_ms']} "
+            f"tokens={a['input_tokens']}/{a['output_tokens']}"
+        )
+        print(f"    args:   {_short(json.dumps(a['args'], ensure_ascii=False))}")
+        print(f"    result: {_short(a['result'] or '')}")
+    return 0
+
+
+def _render_content(content: Any) -> str:
+    if isinstance(content, str):
+        return _short(content)
+    parts = []
+    for block in content:
+        kind = block.get("type")
+        if kind == "text":
+            parts.append(_short(block["text"]))
+        elif kind == "tool_use":
+            parts.append(f"<tool_use {block['name']} {_short(json.dumps(block['input'], ensure_ascii=False))}>")
+        elif kind == "tool_result":
+            parts.append(f"<tool_result {_short(str(block.get('content', '')))}>")
+        else:
+            parts.append(f"<{kind}>")
+    return " | ".join(parts)
+
+
+def _short(text: str, limit: int = 200) -> str:
+    text = text.replace("\n", "\\n")
+    return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
 if __name__ == "__main__":

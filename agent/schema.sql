@@ -1,0 +1,52 @@
+-- Applied idempotently at startup by agent.db.apply_schema.
+
+CREATE TABLE IF NOT EXISTS events (
+    id          BIGSERIAL PRIMARY KEY,
+    thread_id   TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'failed')),
+    lease_until TIMESTAMPTZ,
+    attempts    INT NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    error       TEXT
+);
+
+-- Keeps claiming fast as done rows pile up.
+CREATE INDEX IF NOT EXISTS events_open_idx ON events (id) WHERE status IN ('pending', 'running');
+-- Serves the "earlier open event on the same thread" check in claim_event.
+CREATE INDEX IF NOT EXISTS events_open_thread_idx ON events (thread_id, id) WHERE status IN ('pending', 'running');
+
+CREATE TABLE IF NOT EXISTS messages (
+    id         BIGSERIAL PRIMARY KEY,
+    thread_id  TEXT NOT NULL,
+    seq        INT NOT NULL,
+    role       TEXT NOT NULL,
+    content    JSONB NOT NULL,
+    event_id   BIGINT REFERENCES events(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (thread_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS action_log (
+    id                          BIGSERIAL PRIMARY KEY,
+    event_id                    BIGINT REFERENCES events(id),
+    step_no                     INT,
+    kind                        TEXT CHECK (kind IN ('env', 'external')),
+    tool                        TEXT,
+    args                        JSONB,
+    model_output                JSONB,
+    status                      TEXT CHECK (status IN ('intent', 'done', 'failed')),
+    result                      TEXT,
+    idem_key                    TEXT UNIQUE,
+    input_tokens                INT,
+    output_tokens               INT,
+    cache_creation_input_tokens INT,
+    cache_read_input_tokens     INT,
+    latency_ms                  INT,
+    exec_ms                     INT,
+    wall_ms                     INT,
+    created_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS action_log_event_idx ON action_log (event_id);

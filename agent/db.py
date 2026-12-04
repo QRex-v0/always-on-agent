@@ -1,0 +1,227 @@
+"""PostgreSQL access: schema, event queue, thread history, and the action log."""
+
+from pathlib import Path
+from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from agent import config
+
+SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+NOTIFY_CHANNEL = "new_event"
+MAX_ATTEMPTS = 3
+DEFAULT_LEASE_S = 600.0
+MAX_ERROR_CHARS = 4000
+# Arbitrary constant: serializes concurrent apply_schema calls from workers starting together.
+_SCHEMA_LOCK_KEY = 0x616F61  # "aoa"
+
+
+class LeaseLostError(RuntimeError):
+    """The event was re-claimed by another worker (or finished) while this one held it."""
+
+
+def connect(url: str | None = None, autocommit: bool = True) -> psycopg.Connection[dict[str, Any]]:
+    return psycopg.connect(url or config.DATABASE_URL, autocommit=autocommit, row_factory=dict_row)
+
+
+def apply_schema(conn: psycopg.Connection) -> None:
+    sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    with conn.transaction():
+        # Concurrent CREATE ... IF NOT EXISTS can still collide on the catalog.
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
+        conn.execute(sql)
+
+
+def enqueue(conn: psycopg.Connection, thread_id: str, payload: str) -> int:
+    with conn.transaction():
+        row = conn.execute(
+            "INSERT INTO events (thread_id, payload, status) VALUES (%s, %s, 'pending') RETURNING id",
+            (thread_id, payload),
+        ).fetchone()
+        # NOTIFY is delivered only when this transaction commits.
+        conn.execute(f"NOTIFY {NOTIFY_CHANNEL}")
+    return row["id"]
+
+
+def claim_event(conn: psycopg.Connection, lease_s: float = DEFAULT_LEASE_S) -> dict[str, Any] | None:
+    """Atomically lease the oldest claimable event, or return None.
+
+    An event is skipped while an earlier event on its thread is still pending or
+    running, so one thread's turns never overlap and always run in order.
+    """
+    with conn.transaction():
+        return conn.execute(
+            """
+            UPDATE events
+               SET status = 'running',
+                   lease_until = now() + make_interval(secs => %s),
+                   attempts = attempts + 1
+             WHERE id = (
+                   SELECT e.id FROM events e
+                    WHERE (e.status = 'pending' OR (e.status = 'running' AND e.lease_until < now()))
+                      AND e.attempts < %s
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events p
+                           WHERE p.thread_id = e.thread_id
+                             AND p.id < e.id
+                             AND p.status IN ('pending', 'running'))
+                    ORDER BY e.id
+                    LIMIT 1
+                      FOR UPDATE SKIP LOCKED)
+            RETURNING *
+            """,
+            (float(lease_s), MAX_ATTEMPTS),
+        ).fetchone()
+
+
+def fail_exhausted(conn: psycopg.Connection) -> list[int]:
+    """Mark running events whose lease expired after the last allowed attempt as failed."""
+    with conn.transaction():
+        rows = conn.execute(
+            """
+            UPDATE events
+               SET status = 'failed', finished_at = now(), lease_until = NULL,
+                   error = coalesce(error, 'lease expired after final attempt')
+             WHERE status = 'running' AND lease_until < now() AND attempts >= %s
+            RETURNING id
+            """,
+            (MAX_ATTEMPTS,),
+        ).fetchall()
+    return [row["id"] for row in rows]
+
+
+def renew_lease(conn: psycopg.Connection, event: dict[str, Any], lease_s: float = DEFAULT_LEASE_S) -> None:
+    with conn.transaction():
+        cur = conn.execute(
+            """
+            UPDATE events SET lease_until = now() + make_interval(secs => %s)
+             WHERE id = %s AND status = 'running' AND attempts = %s
+            """,
+            (float(lease_s), event["id"], event["attempts"]),
+        )
+        if cur.rowcount != 1:
+            raise LeaseLostError(f"event {event['id']} attempt {event['attempts']} no longer holds its lease")
+
+
+def load_history(conn: psycopg.Connection, thread_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT role, content FROM messages WHERE thread_id = %s ORDER BY seq", (thread_id,)
+    ).fetchall()
+    return [{"role": row["role"], "content": row["content"]} for row in rows]
+
+
+def complete_event(conn: psycopg.Connection, event: dict[str, Any], new_messages: list[dict[str, Any]]) -> None:
+    """Write the turn's messages and mark the event done, all in one transaction.
+
+    The status check fences out a worker whose lease was taken over: its messages
+    are rolled back along with everything else.
+    """
+    with conn.transaction():
+        cur = conn.execute(
+            """
+            UPDATE events SET status = 'done', finished_at = now(), lease_until = NULL, error = NULL
+             WHERE id = %s AND status = 'running' AND attempts = %s
+            """,
+            (event["id"], event["attempts"]),
+        )
+        if cur.rowcount != 1:
+            raise LeaseLostError(f"event {event['id']} attempt {event['attempts']} no longer holds its lease")
+        next_seq = conn.execute(
+            "SELECT coalesce(max(seq) + 1, 0) AS next FROM messages WHERE thread_id = %s",
+            (event["thread_id"],),
+        ).fetchone()["next"]
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO messages (thread_id, seq, role, content, event_id) VALUES (%s, %s, %s, %s, %s)",
+                [
+                    (event["thread_id"], next_seq + i, msg["role"], Jsonb(msg["content"]), event["id"])
+                    for i, msg in enumerate(new_messages)
+                ],
+            )
+
+
+def release_failed(conn: psycopg.Connection, event: dict[str, Any], error: str) -> str | None:
+    """Return a failed attempt to 'pending', or 'failed' once attempts are used up.
+
+    Returns the new status, or None if this worker no longer held the event.
+    """
+    with conn.transaction():
+        row = conn.execute(
+            """
+            UPDATE events
+               SET status = CASE WHEN attempts >= %(max)s THEN 'failed' ELSE 'pending' END,
+                   finished_at = CASE WHEN attempts >= %(max)s THEN now() END,
+                   lease_until = NULL,
+                   error = %(error)s
+             WHERE id = %(id)s AND status = 'running' AND attempts = %(attempts)s
+            RETURNING status
+            """,
+            {"max": MAX_ATTEMPTS, "error": error[:MAX_ERROR_CHARS], "id": event["id"], "attempts": event["attempts"]},
+        ).fetchone()
+    return row["status"] if row else None
+
+
+def log_intent(
+    conn: psycopg.Connection,
+    *,
+    event_id: int,
+    step_no: int,
+    kind: str,
+    tool: str,
+    args: dict[str, Any],
+    model_output: dict[str, Any],
+    idem_key: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_creation_input_tokens: int,
+    cache_read_input_tokens: int,
+    latency_ms: int,
+) -> int:
+    with conn.transaction():
+        row = conn.execute(
+            """
+            INSERT INTO action_log (event_id, step_no, kind, tool, args, model_output, status, idem_key,
+                                    input_tokens, output_tokens, cache_creation_input_tokens,
+                                    cache_read_input_tokens, latency_ms)
+            VALUES (%s, %s, %s, %s, %s, %s, 'intent', %s, %s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (
+                event_id, step_no, kind, tool, Jsonb(args), Jsonb(model_output), idem_key,
+                input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, latency_ms,
+            ),
+        ).fetchone()
+    return row["id"]
+
+
+def log_result(
+    conn: psycopg.Connection, action_id: int, *, status: str, result: str, exec_ms: int, wall_ms: int
+) -> None:
+    with conn.transaction():
+        conn.execute(
+            "UPDATE action_log SET status = %s, result = %s, exec_ms = %s, wall_ms = %s WHERE id = %s",
+            (status, result, exec_ms, wall_ms, action_id),
+        )
+
+
+def thread_messages(conn: psycopg.Connection, thread_id: str) -> list[dict[str, Any]]:
+    return conn.execute(
+        "SELECT seq, role, content, event_id, created_at FROM messages WHERE thread_id = %s ORDER BY seq",
+        (thread_id,),
+    ).fetchall()
+
+
+def thread_events(conn: psycopg.Connection, thread_id: str) -> list[dict[str, Any]]:
+    return conn.execute("SELECT * FROM events WHERE thread_id = %s ORDER BY id", (thread_id,)).fetchall()
+
+
+def thread_actions(conn: psycopg.Connection, thread_id: str) -> list[dict[str, Any]]:
+    return conn.execute(
+        """
+        SELECT a.* FROM action_log a JOIN events e ON e.id = a.event_id
+         WHERE e.thread_id = %s ORDER BY a.id
+        """,
+        (thread_id,),
+    ).fetchall()

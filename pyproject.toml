@@ -7,8 +7,12 @@ requires-python = ">=3.12"
 dependencies = [
     "anthropic>=0.40",
     "openai>=1.50",
+    "psycopg[binary]>=3.2",
     "python-dotenv>=1.0",
 ]
+
+[project.scripts]
+agent = "agent.cli:main"
 
 [build-system]
 requires = ["hatchling"]

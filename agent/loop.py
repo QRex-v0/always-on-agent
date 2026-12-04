@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from agent.config import PROJECT_ROOT
 from agent.llm import LLM
@@ -65,6 +65,29 @@ class RunResult:
     output_tokens: int
     wall_time_s: float
     transcript_path: Path
+    # Messages this run added after `history`, starting with the task itself.
+    new_messages: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class StepInfo:
+    step_no: int
+    model_output: dict[str, Any]
+    input_tokens: int
+    output_tokens: int
+    cache_creation_input_tokens: int
+    cache_read_input_tokens: int
+    latency_ms: int
+
+
+class TurnObserver(Protocol):
+    """Hooks for durable bookkeeping. An exception from any hook aborts the run."""
+
+    def on_step(self, step_no: int) -> None: ...
+
+    def before_tool(self, step: StepInfo, tool_use_id: str, name: str, args: dict[str, Any]) -> None: ...
+
+    def after_tool(self, step: StepInfo, result: dict[str, Any]) -> None: ...
 
 
 def run(
@@ -73,12 +96,15 @@ def run(
     llm: LLM,
     max_steps: int = 20,
     runs_dir: Path = DEFAULT_RUNS_DIR,
+    history: list[dict[str, Any]] | None = None,
+    observer: TurnObserver | None = None,
 ) -> RunResult:
     run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}"
     runs_dir.mkdir(parents=True, exist_ok=True)
     transcript_path = runs_dir / f"{run_id}.jsonl"
 
-    messages: list[dict[str, Any]] = [{"role": "user", "content": task}]
+    messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": task}]
+    first_new = len(messages) - 1
     total_in = total_out = 0
     final_answer = ""
     stop_reason = "max_steps"
@@ -87,6 +113,8 @@ def run(
 
     for step_no in range(1, max_steps + 1):
         steps = step_no
+        if observer:
+            observer.on_step(step_no)
         call_started = time.perf_counter()
         response = llm.complete(system=SYSTEM_PROMPT, messages=messages, tools=TOOLS)
         latency_ms = _ms_since(call_started)
@@ -98,7 +126,27 @@ def run(
         tool_calls = [block for block in content if block.type == "tool_use"]
         messages.append({"role": "assistant", "content": [_block_to_param(b) for b in content]})
 
-        tool_results = [_run_tool(sandbox, call.id, call.name, call.input) for call in tool_calls]
+        step = StepInfo(
+            step_no=step_no,
+            model_output={
+                "stop_reason": response.raw.stop_reason,
+                "text": texts,
+                "tool_calls": [{"id": call.id, "name": call.name, "input": call.input} for call in tool_calls],
+            },
+            input_tokens=response.input_tokens,
+            output_tokens=response.output_tokens,
+            cache_creation_input_tokens=response.cache_creation_input_tokens,
+            cache_read_input_tokens=response.cache_read_input_tokens,
+            latency_ms=latency_ms,
+        )
+        tool_results = []
+        for call in tool_calls:
+            if observer:
+                observer.before_tool(step, call.id, call.name, call.input)
+            result = _run_tool(sandbox, call.id, call.name, call.input)
+            if observer:
+                observer.after_tool(step, result)
+            tool_results.append(result)
 
         _append_jsonl(
             transcript_path,
@@ -106,18 +154,12 @@ def run(
                 "run_id": run_id,
                 "step_no": step_no,
                 "timestamp": datetime.now(UTC).isoformat(),
-                "model_output": {
-                    "stop_reason": response.raw.stop_reason,
-                    "text": texts,
-                    "tool_calls": [
-                        {"id": call.id, "name": call.name, "input": call.input} for call in tool_calls
-                    ],
-                },
+                "model_output": step.model_output,
                 "tool_results": tool_results,
-                "input_tokens": response.input_tokens,
-                "output_tokens": response.output_tokens,
-                "cache_creation_input_tokens": response.cache_creation_input_tokens,
-                "cache_read_input_tokens": response.cache_read_input_tokens,
+                "input_tokens": step.input_tokens,
+                "output_tokens": step.output_tokens,
+                "cache_creation_input_tokens": step.cache_creation_input_tokens,
+                "cache_read_input_tokens": step.cache_read_input_tokens,
                 "latency_ms": latency_ms,
             },
         )
@@ -151,6 +193,7 @@ def run(
         output_tokens=total_out,
         wall_time_s=time.perf_counter() - started,
         transcript_path=transcript_path,
+        new_messages=messages[first_new:],
     )
 
 
@@ -167,10 +210,13 @@ def truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
 
 def _run_tool(sandbox: Sandbox, tool_use_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
     started = time.perf_counter()
+    exec_ms: int | None = None
     is_error = False
     try:
         if name == "bash":
             result = sandbox.exec(args["command"])
+            # The sandbox times only the command, not the approval prompt before it.
+            exec_ms = result.duration_ms
             output = f"exit_code: {result.exit_code}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         elif name == "read_file":
             output = sandbox.read_file(args["path"])
@@ -182,13 +228,17 @@ def _run_tool(sandbox: Sandbox, tool_use_id: str, name: str, args: dict[str, Any
     except Exception as exc:  # noqa: BLE001 - any failure goes back to the model as a tool error
         output, is_error = f"{type(exc).__name__}: {exc}", True
 
+    wall_ms = _ms_since(started)
     return {
         "tool_use_id": tool_use_id,
         "name": name,
         "is_error": is_error,
         # The API rejects empty tool_result content.
         "output": truncate(output) or "(no output)",
-        "duration_ms": _ms_since(started),
+        # exec_ms: pure execution time. wall_ms: includes any approval wait.
+        # File tools have no approval step, so for them the two are equal.
+        "exec_ms": wall_ms if exec_ms is None else exec_ms,
+        "wall_ms": wall_ms,
     }
 
 

@@ -1,5 +1,6 @@
 import copy
 import json
+import time
 from typing import Any
 
 from anthropic.types import Message, TextBlock, ToolUseBlock, Usage
@@ -124,6 +125,7 @@ def test_one_tool_call_then_end_turn(tmp_path):
     ]
     assert first["model_output"]["text"] == ["Let me check."]
     assert "hello" in first["tool_results"][0]["output"]
+    assert set(first["tool_results"][0]) == {"tool_use_id", "name", "is_error", "output", "exec_ms", "wall_ms"}
     assert records[1]["tool_results"] == []
     assert records[1]["model_output"]["stop_reason"] == "end_turn"
 
@@ -206,3 +208,23 @@ def test_anthropic_llm_cache_usage_passed_through():
     )
     response = AnthropicLLM(model="fake-model", client=_FakeClient(message)).complete("", [], [])
     assert (response.cache_creation_input_tokens, response.cache_read_input_tokens) == (300, 1200)
+
+def test_tool_timing_excludes_approval_wait(tmp_path):
+    def slow_yes(_prompt: str) -> str:
+        time.sleep(0.3)  # the user taking a moment to approve
+        return "y"
+
+    sandbox = LocalSandbox(tmp_path / "ws", input_fn=slow_yes)
+    llm = FakeLLM(
+        [
+            make_response(bash_call("toolu_1", "true"), stop_reason="tool_use"),
+            make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn"),
+        ]
+    )
+
+    result = run("run true", sandbox, llm, runs_dir=tmp_path / "runs")
+
+    tool_result = read_transcript(result.transcript_path)[0]["tool_results"][0]
+    assert tool_result["wall_ms"] >= 300
+    assert tool_result["exec_ms"] < 200
+    assert tool_result["exec_ms"] <= tool_result["wall_ms"]

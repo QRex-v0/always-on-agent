@@ -34,3 +34,5 @@ OPENAI_API_KEY: str | None = _get_str("OPENAI_API_KEY")
 OPENROUTER_API_KEY: str | None = _get_str("OPENROUTER_API_KEY")
 DAILY_BUDGET_USD: float = _get_float("DAILY_BUDGET_USD", 5.0)
 AGENT_MODEL: str = _get_str("AGENT_MODEL") or "claude-sonnet-5-5"
+DATABASE_URL: str = _get_str("DATABASE_URL") or "postgresql:///always_on_agent"
+TEST_DATABASE_URL: str = _get_str("TEST_DATABASE_URL") or "postgresql:///always_on_agent_test"
