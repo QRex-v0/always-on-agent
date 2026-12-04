@@ -41,32 +41,32 @@ uv run agent run "create hello.py that prints hello, then run it"
 
 ## Event-driven mode (PostgreSQL)
 
-All state lives in PostgreSQL, so the worker can exit between events. One event is one agent turn on a thread.
+All state lives in PostgreSQL, so the worker can exit between events. One event is one agent turn on a conversation.
 
-Set `DATABASE_URL` (default `postgresql:///always_on_agent`). The schema in `agent/schema.sql` is applied automatically by every command.
+Set `DATABASE_URL` (default `postgresql:///always_on_agent`). The schema in `agent/schema.sql` is applied automatically by every command. Databases created before the thread-to-conversation rename are migrated in place (`thread_id` becomes `conversation_id`), and `--thread` still works as a deprecated alias for `--conversation`.
 
 ```sh
-uv run agent enqueue --thread demo "create hello.py that prints hello"
+uv run agent enqueue --conversation demo "create hello.py that prints hello"
 uv run agent worker --once            # process one event, then exit
 uv run agent worker --loop            # wait for events forever
-uv run agent show --thread demo       # history, events, and action log
+uv run agent show --conversation demo       # history, events, and action log
 ```
 
 - `enqueue` inserts the event and sends `NOTIFY new_event` in the same transaction. `worker --loop` listens on that channel, falls back to polling every 30s, and logs which one woke it.
 - Each claim takes a lease (`--lease`, default 600s), renewed before every model call and tool call. If a worker dies, another worker re-claims the event once the lease expires. After 3 attempts the event is marked `failed`.
-- Events on one thread run one at a time, in order: an event waits while an earlier event on its thread is `pending` or `running`. A `failed` event no longer blocks later events on its thread, so they run without that turn in their history.
+- Events on one conversation run one at a time, in order: an event waits while an earlier event on its conversation is `pending` or `running`. A `failed` event no longer blocks later events on its conversation, so they run without that turn in their history.
 - A turn's messages are written in one transaction when the turn succeeds, together with marking the event `done`. A failed or crashed attempt leaves no messages, so a retry starts from a clean history.
 - Every tool call gets an `action_log` row with `status='intent'` before it runs and `done`/`failed` after. Rows are never deleted; they are the audit trail, including for failed attempts. `exec_ms` is execution time only; `wall_ms` includes any approval wait.
-- Every model call, including the final `end_turn` call, gets one `llm_calls` row with its token counts and latency. The row is committed right after the call returns, so failed attempts still show their cost. Join it to `action_log` on `(event_id, step_no)`. `agent show` prints model calls per event with per-event and per-thread token totals.
+- Every model call, including the final `end_turn` call, gets one `llm_calls` row with its token counts and latency. The row is committed right after the call returns, so failed attempts still show their cost. Join it to `action_log` on `(event_id, step_no)`. `agent show` prints model calls per event with per-event and per-conversation token totals.
 - All current tools act only on the sandbox (`kind='env'`), so a retry simply runs them again. Once `external` tools exist, a retry must first reconcile `intent` rows without a matching `done` (did the side effect happen?) instead of replaying them.
 - `agent show` also prints, per event, the enqueue-to-claim latency (`claimed_at - created_at`; `claimed_at` is the latest claim, so it includes earlier attempts for a retried event) and how long the sandbox took to wake.
 
 ## Docker sandbox
 
-`worker` uses `--sandbox docker` by default; `run` uses `--sandbox local` (pass `--sandbox docker` to use a container named after `--thread`, default `run`). Each thread gets its own long-lived container, which sleeps between turns.
+`worker` uses `--sandbox docker` by default; `run` uses `--sandbox local` (pass `--sandbox docker` to use a container named after `--conversation`, default `run`). Each conversation gets its own long-lived container, which sleeps between turns.
 
-- Container `aoa-<thread_id>`, image `SANDBOX_IMAGE` (default `python:3.12-slim`), running `sleep infinity` under `--init`. Thread IDs with characters outside `[A-Za-z0-9_.-]` are rewritten and get a hash suffix.
-- The thread's workspace `data/workspaces/<thread_id>/` is bind-mounted at `/workspace`, the working directory. File tools read and write the host directory with the same path confinement as the local sandbox.
+- Container `aoa-<conversation_id>`, image `SANDBOX_IMAGE` (default `python:3.12-slim`), running `sleep infinity` under `--init`. Conversation IDs with characters outside `[A-Za-z0-9_.-]` are rewritten and get a hash suffix.
+- The conversation's workspace `data/workspaces/<conversation_id>/` is bind-mounted at `/workspace`, the working directory. File tools read and write the host directory with the same path confinement as the local sandbox.
 - Limits: `--network none` (override with `SANDBOX_NETWORK`), `--memory 1g`, `--cpus 1`, `--pids-limit 256`. No host environment variables are passed in, and each command runs under `env -i` with only `PATH`, `LANG`, and `HOME`, so variables the image sets (such as `GPG_KEY`) are hidden too.
 - Commands run as `docker exec <name> timeout -s KILL <timeout_s> sh -c <cmd>`. Killing the host-side `docker exec` client does not stop the process inside the container, so the in-container `timeout` enforces the limit (it kills the command's whole process group). A host-side timeout of `timeout_s + 5` is the backstop.
 - The container is the safety boundary, so commands run without an approval prompt. The local sandbox keeps the prompt.

@@ -1,8 +1,28 @@
 -- Applied idempotently at startup by agent.db.apply_schema.
 
+-- Rename "thread" to "conversation" in databases created before the rename.
+-- Runs first, so the statements below only ever see the new names.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = 'events' AND column_name = 'thread_id') THEN
+        ALTER TABLE events RENAME COLUMN thread_id TO conversation_id;
+    END IF;
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = 'messages' AND column_name = 'thread_id') THEN
+        ALTER TABLE messages RENAME COLUMN thread_id TO conversation_id;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conname = 'messages_thread_id_seq_key' AND connamespace = current_schema()::regnamespace) THEN
+        -- Renames the constraint's index as well.
+        ALTER TABLE messages RENAME CONSTRAINT messages_thread_id_seq_key TO messages_conversation_id_seq_key;
+    END IF;
+END $$;
+ALTER INDEX IF EXISTS events_open_thread_idx RENAME TO events_open_conversation_idx;
+
 CREATE TABLE IF NOT EXISTS events (
     id          BIGSERIAL PRIMARY KEY,
-    thread_id   TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
     payload     TEXT NOT NULL,
     status      TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'failed')),
     lease_until TIMESTAMPTZ,
@@ -14,8 +34,8 @@ CREATE TABLE IF NOT EXISTS events (
 
 -- Keeps claiming fast as done rows pile up.
 CREATE INDEX IF NOT EXISTS events_open_idx ON events (id) WHERE status IN ('pending', 'running');
--- Serves the "earlier open event on the same thread" check in claim_event.
-CREATE INDEX IF NOT EXISTS events_open_thread_idx ON events (thread_id, id) WHERE status IN ('pending', 'running');
+-- Serves the "earlier open event on the same conversation" check in claim_event.
+CREATE INDEX IF NOT EXISTS events_open_conversation_idx ON events (conversation_id, id) WHERE status IN ('pending', 'running');
 
 ALTER TABLE events
     ADD COLUMN IF NOT EXISTS claimed_at        TIMESTAMPTZ,  -- latest claim; claimed_at - created_at is wake-up latency
@@ -24,13 +44,13 @@ ALTER TABLE events
 
 CREATE TABLE IF NOT EXISTS messages (
     id         BIGSERIAL PRIMARY KEY,
-    thread_id  TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
     seq        INT NOT NULL,
     role       TEXT NOT NULL,
     content    JSONB NOT NULL,
     event_id   BIGINT REFERENCES events(id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (thread_id, seq)
+    UNIQUE (conversation_id, seq)
 );
 
 CREATE TABLE IF NOT EXISTS action_log (

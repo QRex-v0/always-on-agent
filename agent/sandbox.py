@@ -155,21 +155,21 @@ _HOST_TIMEOUT_GRACE_S = 5
 _DOCKER_CMD_TIMEOUT_S = 120  # create/start/stop; a first `docker run` may pull the image
 
 
-def sanitize_thread_id(thread_id: str) -> str:
-    """Map a thread ID to a string safe for a container name and a directory name.
+def sanitize_conversation_id(conversation_id: str) -> str:
+    """Map a conversation ID to a string safe for a container name and a directory name.
 
     Safe IDs pass through unchanged. Others are rewritten and get a hash suffix, so
     two IDs that rewrite to the same text (`a/b`, `a:b`) still map to different names.
     """
-    if _SAFE_ID.fullmatch(thread_id) and thread_id not in (".", ".."):
-        return thread_id
-    cleaned = re.sub(r"[^a-zA-Z0-9_.-]", "-", thread_id).strip(".-")[:40] or "thread"
-    digest = hashlib.sha256(thread_id.encode()).hexdigest()[:10]
+    if _SAFE_ID.fullmatch(conversation_id) and conversation_id not in (".", ".."):
+        return conversation_id
+    cleaned = re.sub(r"[^a-zA-Z0-9_.-]", "-", conversation_id).strip(".-")[:40] or "conversation"
+    digest = hashlib.sha256(conversation_id.encode()).hexdigest()[:10]
     return f"{cleaned}-{digest}"
 
 
 class DockerSandbox:
-    """One long-lived container per thread, with the thread's workspace bind-mounted at /workspace.
+    """One long-lived container per conversation, with the conversation's workspace bind-mounted at /workspace.
 
     The container is the safety boundary: no network (by default), resource limits,
     and no host environment, so commands run without an approval prompt.
@@ -177,14 +177,14 @@ class DockerSandbox:
 
     def __init__(
         self,
-        thread_id: str,
+        conversation_id: str,
         *,
         image: str | None = None,
         network: str | None = None,
         workspaces_dir: Path = DEFAULT_WORKSPACES_DIR,
     ) -> None:
-        self.thread_id = thread_id
-        slug = sanitize_thread_id(thread_id)
+        self.conversation_id = conversation_id
+        slug = sanitize_conversation_id(conversation_id)
         self.name = f"aoa-{slug}"
         self.image = image or config.SANDBOX_IMAGE
         self.network = network or config.SANDBOX_NETWORK
@@ -279,7 +279,7 @@ class DockerSandbox:
         _docker(
             "run", "--detach", "--init",
             "--name", self.name,
-            "--label", "always-on-agent.thread",
+            "--label", "always-on-agent.conversation",
             "--network", self.network,
             "--memory", "1g",
             "--cpus", "1",

@@ -9,7 +9,7 @@ import pytest
 from anthropic.types import TextBlock
 
 from agent import config, db
-from agent.sandbox import DockerSandbox, PathOutsideSandboxError, sanitize_thread_id
+from agent.sandbox import DockerSandbox, PathOutsideSandboxError, sanitize_conversation_id
 from agent.worker import process_one
 from test_loop import FakeLLM, bash_call, make_response
 
@@ -59,19 +59,19 @@ def _inspect(name: str) -> dict:
     return json.loads(out.stdout)[0]
 
 
-def test_sanitize_thread_id():
-    assert sanitize_thread_id("thread-1_a.b") == "thread-1_a.b"
-    assert sanitize_thread_id("a/b") != sanitize_thread_id("a:b")
+def test_sanitize_conversation_id():
+    assert sanitize_conversation_id("conversation-1_a.b") == "conversation-1_a.b"
+    assert sanitize_conversation_id("a/b") != sanitize_conversation_id("a:b")
     for unsafe in ("a/b", "../../etc", "..", "user@example.com", "x" * 200, "日本"):
-        slug = sanitize_thread_id(unsafe)
+        slug = sanitize_conversation_id(unsafe)
         assert "/" not in slug and slug not in (".", "..")
         assert len(slug) <= 63
-        assert sanitize_thread_id(unsafe) == slug  # stable
+        assert sanitize_conversation_id(unsafe) == slug  # stable
 
 
 # (a)
 @needs_docker
-def test_threads_are_isolated(make_sandbox):
+def test_conversations_are_isolated(make_sandbox):
     a, b = make_sandbox("a"), make_sandbox("b")
     a.ensure_running()
     b.ensure_running()
@@ -211,11 +211,11 @@ def test_file_tools_stay_confined(make_sandbox, tmp_path):
 
 
 @needs_docker
-def test_worker_wakes_and_hibernates_thread_container(tmp_path):
+def test_worker_wakes_and_hibernates_conversation_container(tmp_path):
     with db.connect(config.TEST_DATABASE_URL) as conn:
         db.apply_schema(conn)
         conn.execute("TRUNCATE llm_calls, action_log, messages, events RESTART IDENTITY CASCADE")
-        thread_id = f"test-{uuid.uuid4().hex[:8]}-worker"
+        conversation_id = f"test-{uuid.uuid4().hex[:8]}-worker"
         sandboxes: list[DockerSandbox] = []
 
         def factory(tid: str) -> DockerSandbox:
@@ -223,7 +223,7 @@ def test_worker_wakes_and_hibernates_thread_container(tmp_path):
             return sandboxes[-1]
 
         try:
-            first = db.enqueue(conn, thread_id, "write a file")
+            first = db.enqueue(conn, conversation_id, "write a file")
             llm = FakeLLM(
                 [
                     make_response(bash_call("toolu_1", "echo hi > out.txt && hostname"), stop_reason="tool_use"),
@@ -242,7 +242,7 @@ def test_worker_wakes_and_hibernates_thread_container(tmp_path):
             action = conn.execute("SELECT status, result FROM action_log").fetchone()
             assert action["status"] == "done" and "exit_code: 0" in action["result"]
 
-            second = db.enqueue(conn, thread_id, "again")
+            second = db.enqueue(conn, conversation_id, "again")
             process_one(conn, factory, FakeLLM([make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn")]), runs_dir=tmp_path, hibernate_mode="pause")
             row = conn.execute("SELECT * FROM events WHERE id = %s", (second,)).fetchone()
             assert row["sandbox_wake_kind"] == "started"

@@ -1,4 +1,4 @@
-"""PostgreSQL access: schema, event queue, thread history, and the action log."""
+"""PostgreSQL access: schema, event queue, conversation history, and the action log."""
 
 from pathlib import Path
 from typing import Any
@@ -34,11 +34,11 @@ def apply_schema(conn: psycopg.Connection) -> None:
         conn.execute(sql)
 
 
-def enqueue(conn: psycopg.Connection, thread_id: str, payload: str) -> int:
+def enqueue(conn: psycopg.Connection, conversation_id: str, payload: str) -> int:
     with conn.transaction():
         row = conn.execute(
-            "INSERT INTO events (thread_id, payload, status) VALUES (%s, %s, 'pending') RETURNING id",
-            (thread_id, payload),
+            "INSERT INTO events (conversation_id, payload, status) VALUES (%s, %s, 'pending') RETURNING id",
+            (conversation_id, payload),
         ).fetchone()
         # NOTIFY is delivered only when this transaction commits.
         conn.execute(f"NOTIFY {NOTIFY_CHANNEL}")
@@ -48,8 +48,8 @@ def enqueue(conn: psycopg.Connection, thread_id: str, payload: str) -> int:
 def claim_event(conn: psycopg.Connection, lease_s: float = DEFAULT_LEASE_S) -> dict[str, Any] | None:
     """Atomically lease the oldest claimable event, or return None.
 
-    An event is skipped while an earlier event on its thread is still pending or
-    running, so one thread's turns never overlap and always run in order.
+    An event is skipped while an earlier event on its conversation is still pending or
+    running, so one conversation's turns never overlap and always run in order.
     """
     with conn.transaction():
         return conn.execute(
@@ -65,7 +65,7 @@ def claim_event(conn: psycopg.Connection, lease_s: float = DEFAULT_LEASE_S) -> d
                       AND e.attempts < %s
                       AND NOT EXISTS (
                           SELECT 1 FROM events p
-                           WHERE p.thread_id = e.thread_id
+                           WHERE p.conversation_id = e.conversation_id
                              AND p.id < e.id
                              AND p.status IN ('pending', 'running'))
                     ORDER BY e.id
@@ -119,9 +119,9 @@ def record_wake(conn: psycopg.Connection, event: dict[str, Any], wake_ms: int, k
             raise LeaseLostError(f"event {event['id']} attempt {event['attempts']} no longer holds its lease")
 
 
-def load_history(conn: psycopg.Connection, thread_id: str) -> list[dict[str, Any]]:
+def load_history(conn: psycopg.Connection, conversation_id: str) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT role, content FROM messages WHERE thread_id = %s ORDER BY seq", (thread_id,)
+        "SELECT role, content FROM messages WHERE conversation_id = %s ORDER BY seq", (conversation_id,)
     ).fetchall()
     return [{"role": row["role"], "content": row["content"]} for row in rows]
 
@@ -143,14 +143,14 @@ def complete_event(conn: psycopg.Connection, event: dict[str, Any], new_messages
         if cur.rowcount != 1:
             raise LeaseLostError(f"event {event['id']} attempt {event['attempts']} no longer holds its lease")
         next_seq = conn.execute(
-            "SELECT coalesce(max(seq) + 1, 0) AS next FROM messages WHERE thread_id = %s",
-            (event["thread_id"],),
+            "SELECT coalesce(max(seq) + 1, 0) AS next FROM messages WHERE conversation_id = %s",
+            (event["conversation_id"],),
         ).fetchone()["next"]
         with conn.cursor() as cur:
             cur.executemany(
-                "INSERT INTO messages (thread_id, seq, role, content, event_id) VALUES (%s, %s, %s, %s, %s)",
+                "INSERT INTO messages (conversation_id, seq, role, content, event_id) VALUES (%s, %s, %s, %s, %s)",
                 [
-                    (event["thread_id"], next_seq + i, msg["role"], Jsonb(msg["content"]), event["id"])
+                    (event["conversation_id"], next_seq + i, msg["role"], Jsonb(msg["content"]), event["id"])
                     for i, msg in enumerate(new_messages)
                 ],
             )
@@ -238,34 +238,34 @@ def log_result(
         )
 
 
-def thread_messages(conn: psycopg.Connection, thread_id: str) -> list[dict[str, Any]]:
+def conversation_messages(conn: psycopg.Connection, conversation_id: str) -> list[dict[str, Any]]:
     return conn.execute(
-        "SELECT seq, role, content, event_id, created_at FROM messages WHERE thread_id = %s ORDER BY seq",
-        (thread_id,),
+        "SELECT seq, role, content, event_id, created_at FROM messages WHERE conversation_id = %s ORDER BY seq",
+        (conversation_id,),
     ).fetchall()
 
 
-def thread_events(conn: psycopg.Connection, thread_id: str) -> list[dict[str, Any]]:
-    return conn.execute("SELECT * FROM events WHERE thread_id = %s ORDER BY id", (thread_id,)).fetchall()
+def conversation_events(conn: psycopg.Connection, conversation_id: str) -> list[dict[str, Any]]:
+    return conn.execute("SELECT * FROM events WHERE conversation_id = %s ORDER BY id", (conversation_id,)).fetchall()
 
 
-def thread_actions(conn: psycopg.Connection, thread_id: str) -> list[dict[str, Any]]:
+def conversation_actions(conn: psycopg.Connection, conversation_id: str) -> list[dict[str, Any]]:
     return conn.execute(
         """
         SELECT a.* FROM action_log a JOIN events e ON e.id = a.event_id
-         WHERE e.thread_id = %s ORDER BY a.id
+         WHERE e.conversation_id = %s ORDER BY a.id
         """,
-        (thread_id,),
+        (conversation_id,),
     ).fetchall()
 
 
-def thread_llm_calls(conn: psycopg.Connection, thread_id: str) -> list[dict[str, Any]]:
+def conversation_llm_calls(conn: psycopg.Connection, conversation_id: str) -> list[dict[str, Any]]:
     return conn.execute(
         """
         SELECT c.* FROM llm_calls c JOIN events e ON e.id = c.event_id
-         WHERE e.thread_id = %s ORDER BY c.id
+         WHERE e.conversation_id = %s ORDER BY c.id
         """,
-        (thread_id,),
+        (conversation_id,),
     ).fetchall()
 
 
@@ -276,7 +276,7 @@ def sum_tokens(calls: list[dict[str, Any]]) -> dict[str, int]:
     return {field: sum(call[field] or 0 for call in calls) for field in TOKEN_FIELDS}
 
 
-def thread_token_totals(conn: psycopg.Connection, thread_id: str) -> dict[str, int]:
+def conversation_token_totals(conn: psycopg.Connection, conversation_id: str) -> dict[str, int]:
     row = conn.execute(
         """
         SELECT coalesce(sum(c.input_tokens), 0)                AS input_tokens,
@@ -284,8 +284,8 @@ def thread_token_totals(conn: psycopg.Connection, thread_id: str) -> dict[str, i
                coalesce(sum(c.cache_creation_input_tokens), 0) AS cache_creation_input_tokens,
                coalesce(sum(c.cache_read_input_tokens), 0)     AS cache_read_input_tokens
           FROM llm_calls c JOIN events e ON e.id = c.event_id
-         WHERE e.thread_id = %s
+         WHERE e.conversation_id = %s
         """,
-        (thread_id,),
+        (conversation_id,),
     ).fetchone()
     return {field: int(row[field]) for field in TOKEN_FIELDS}

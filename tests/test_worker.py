@@ -36,15 +36,15 @@ def event_row(conn, event_id: int) -> dict[str, Any]:
     return conn.execute("SELECT * FROM events WHERE id = %s", (event_id,)).fetchone()
 
 
-def insert_event(conn, thread_id: str, status: str, attempts: int, lease_offset_s: float | None) -> int:
+def insert_event(conn, conversation_id: str, status: str, attempts: int, lease_offset_s: float | None) -> int:
     return conn.execute(
         """
-        INSERT INTO events (thread_id, payload, status, attempts, lease_until)
+        INSERT INTO events (conversation_id, payload, status, attempts, lease_until)
         VALUES (%s, 'stuck', %s, %s, CASE WHEN %s::float8 IS NULL THEN NULL
                                           ELSE now() + make_interval(secs => %s::float8) END)
         RETURNING id
         """,
-        (thread_id, status, attempts, lease_offset_s, lease_offset_s),
+        (conversation_id, status, attempts, lease_offset_s, lease_offset_s),
     ).fetchone()["id"]
 
 
@@ -72,7 +72,7 @@ def test_second_event_sees_first_events_history(conn, sandbox, tmp_path):
         {"role": "assistant", "content": [{"type": "text", "text": "Hi Ada"}]},
         {"role": "user", "content": "what is my name?"},
     ]
-    rows = db.thread_messages(conn, "t1")
+    rows = db.conversation_messages(conn, "t1")
     assert [(r["seq"], r["role"], r["event_id"]) for r in rows] == [
         (0, "user", first),
         (1, "assistant", first),
@@ -172,7 +172,7 @@ def test_event_fails_after_three_attempts(conn, sandbox, tmp_path):
     assert row["finished_at"] is not None
     assert row["error"] == "RuntimeError: model unavailable"
     assert process_one(conn, sandbox, FailingLLM(), runs_dir=tmp_path) is None
-    assert db.thread_messages(conn, "t1") == []
+    assert db.conversation_messages(conn, "t1") == []
 
 
 def test_expired_lease_on_last_attempt_is_marked_failed(conn):
@@ -190,7 +190,7 @@ def test_concurrent_claims_take_each_event_exactly_once():
     with db.connect(config.TEST_DATABASE_URL) as setup:
         db.apply_schema(setup)
         setup.execute("TRUNCATE llm_calls, action_log, messages, events RESTART IDENTITY CASCADE")
-        event_ids = {db.enqueue(setup, f"thread-{i}", f"event {i}") for i in range(20)}
+        event_ids = {db.enqueue(setup, f"conversation-{i}", f"event {i}") for i in range(20)}
 
     barrier = threading.Barrier(2)
     claimed: list[list[int]] = [[], []]
@@ -219,7 +219,7 @@ def test_concurrent_claims_take_each_event_exactly_once():
     assert set(all_claims) == event_ids
 
 
-def test_events_on_one_thread_are_claimed_in_order_one_at_a_time(conn):
+def test_events_on_one_conversation_are_claimed_in_order_one_at_a_time(conn):
     first = db.enqueue(conn, "t1", "one")
     second = db.enqueue(conn, "t1", "two")
     other = db.enqueue(conn, "t2", "other")
@@ -229,7 +229,7 @@ def test_events_on_one_thread_are_claimed_in_order_one_at_a_time(conn):
     assert db.claim_event(conn) is None
 
     conn.execute("UPDATE events SET status = 'failed' WHERE id = %s", (first,))
-    assert db.claim_event(conn)["id"] == second  # a failed event does not block its thread
+    assert db.claim_event(conn)["id"] == second  # a failed event does not block its conversation
 
 
 # (e)
@@ -251,7 +251,7 @@ def test_notify_is_not_delivered_when_enqueue_rolls_back(conn):
     with psycopg.connect(config.TEST_DATABASE_URL, autocommit=True) as listener:
         listener.execute(f"LISTEN {db.NOTIFY_CHANNEL}")
         with pytest.raises(psycopg.errors.NotNullViolation):
-            db.enqueue(conn, None, "no thread")  # type: ignore[arg-type]
+            db.enqueue(conn, None, "no conversation")  # type: ignore[arg-type]
         assert list(listener.notifies(timeout=0.5, stop_after=1)) == []
 
 
@@ -285,7 +285,7 @@ def test_worker_loop_wakes_on_notification(conn, sandbox, tmp_path, caplog):
     assert errors == []
     assert "startup: processed 1 event(s)" in caplog.text
     assert "wake-up from notification: processed 1 event(s)" in caplog.text
-    assert [m["role"] for m in db.thread_messages(conn, "t1")] == ["user", "assistant"] * 2
+    assert [m["role"] for m in db.conversation_messages(conn, "t1")] == ["user", "assistant"] * 2
 
 
 def test_worker_loop_falls_back_to_polling(conn, sandbox, tmp_path, caplog):
@@ -332,7 +332,7 @@ def test_every_model_call_is_recorded_including_the_final_one(conn, sandbox, tmp
     )
     process_one(conn, sandbox, llm, runs_dir=tmp_path)
 
-    calls = db.thread_llm_calls(conn, "t1")
+    calls = db.conversation_llm_calls(conn, "t1")
     assert [(c["event_id"], c["step_no"], c["stop_reason"]) for c in calls] == [
         (event_id, 1, "tool_use"),
         (event_id, 2, "tool_use"),
@@ -342,7 +342,7 @@ def test_every_model_call_is_recorded_including_the_final_one(conn, sandbox, tmp
     assert calls[2]["cache_read_input_tokens"] == 250
     assert {c["model"] for c in calls} == {"fake-model"}
     assert all(c["latency_ms"] is not None for c in calls)
-    assert db.thread_token_totals(conn, "t1") == {
+    assert db.conversation_token_totals(conn, "t1") == {
         "input_tokens": 600,
         "output_tokens": 60,
         "cache_creation_input_tokens": 0,
@@ -366,14 +366,14 @@ def test_step_with_two_tool_calls_is_counted_once(conn, sandbox, tmp_path):
     )
     process_one(conn, sandbox, llm, runs_dir=tmp_path)
 
-    actions = db.thread_actions(conn, "t1")
+    actions = db.conversation_actions(conn, "t1")
     assert [(a["step_no"], a["idem_key"]) for a in actions] == [
         (1, f"{event_id}:1:toolu_1"),
         (1, f"{event_id}:1:toolu_2"),
     ]
-    step_one_calls = [c for c in db.thread_llm_calls(conn, "t1") if c["step_no"] == 1]
+    step_one_calls = [c for c in db.conversation_llm_calls(conn, "t1") if c["step_no"] == 1]
     assert len(step_one_calls) == 1
-    totals = db.thread_token_totals(conn, "t1")
+    totals = db.conversation_token_totals(conn, "t1")
     assert (totals["input_tokens"], totals["output_tokens"]) == (107, 13)
 
     # Joining on (event_id, step_no) attributes the step's cost to its tool calls without copying it.
@@ -404,13 +404,13 @@ def test_failed_turn_still_records_its_model_calls(conn, sandbox, tmp_path):
     process_one(conn, sandbox, llm, runs_dir=tmp_path)
 
     assert event_row(conn, event_id)["status"] == "pending"
-    assert db.thread_messages(conn, "t1") == []
-    calls = db.thread_llm_calls(conn, "t1")
+    assert db.conversation_messages(conn, "t1") == []
+    calls = db.conversation_llm_calls(conn, "t1")
     assert [(c["event_id"], c["step_no"], c["input_tokens"]) for c in calls] == [
         (event_id, 1, 40),
         (event_id, 2, 60),
     ]
-    assert db.thread_token_totals(conn, "t1")["input_tokens"] == 100
+    assert db.conversation_token_totals(conn, "t1")["input_tokens"] == 100
 
 
 def test_action_log_has_no_token_columns(conn):
@@ -449,12 +449,12 @@ class LifecycleSandbox(LocalSandbox):
         self.calls.append(f"hibernate:{mode}")
 
 
-def test_worker_uses_one_sandbox_per_thread_and_hibernates(conn, tmp_path):
+def test_worker_uses_one_sandbox_per_conversation_and_hibernates(conn, tmp_path):
     made: dict[str, LifecycleSandbox] = {}
 
-    def factory(thread_id: str) -> LifecycleSandbox:
-        made[thread_id] = LifecycleSandbox(tmp_path / thread_id)
-        return made[thread_id]
+    def factory(conversation_id: str) -> LifecycleSandbox:
+        made[conversation_id] = LifecycleSandbox(tmp_path / conversation_id)
+        return made[conversation_id]
 
     event_id = db.enqueue(conn, "t1", "hi")
     process_one(conn, factory, FakeLLM([text_response("hello")]), runs_dir=tmp_path, hibernate_mode="pause")
@@ -469,7 +469,7 @@ def test_worker_hibernates_after_failed_turn(conn, tmp_path):
     sandbox = LifecycleSandbox(tmp_path / "ws")
     event_id = db.enqueue(conn, "t1", "hi")
 
-    process_one(conn, lambda _thread: sandbox, FailingLLM(), runs_dir=tmp_path)
+    process_one(conn, lambda _conversation: sandbox, FailingLLM(), runs_dir=tmp_path)
 
     assert sandbox.calls == ["wake", "hibernate:None"]
     assert event_row(conn, event_id)["status"] == "pending"
@@ -479,7 +479,7 @@ def test_failed_wake_releases_event(conn, tmp_path):
     sandbox = LifecycleSandbox(tmp_path / "ws", fail_wake=True)
     event_id = db.enqueue(conn, "t1", "hi")
 
-    process_one(conn, lambda _thread: sandbox, FakeLLM([]), runs_dir=tmp_path)
+    process_one(conn, lambda _conversation: sandbox, FakeLLM([]), runs_dir=tmp_path)
 
     row = event_row(conn, event_id)
     assert (row["status"], row["error"]) == ("pending", "RuntimeError: docker daemon gone")
@@ -511,9 +511,9 @@ def test_failed_turn_leaves_no_messages_and_retry_is_clean(conn, sandbox, tmp_pa
     row = event_row(conn, event_id)
     assert (row["status"], row["attempts"]) == ("pending", 1)
     assert row["error"] == "RuntimeError: connection reset"
-    assert db.thread_messages(conn, "t1") == []
+    assert db.conversation_messages(conn, "t1") == []
     # The audit trail of the failed attempt survives.
-    assert [(a["idem_key"], a["status"]) for a in db.thread_actions(conn, "t1")] == [(f"{event_id}:1:toolu_a1", "done")]
+    assert [(a["idem_key"], a["status"]) for a in db.conversation_actions(conn, "t1")] == [(f"{event_id}:1:toolu_a1", "done")]
 
     retry = FakeLLM(
         [make_response(bash_call("toolu_b1", "echo second"), stop_reason="tool_use"), text_response("made it")]
@@ -523,7 +523,7 @@ def test_failed_turn_leaves_no_messages_and_retry_is_clean(conn, sandbox, tmp_pa
     assert retry.calls[0] == [{"role": "user", "content": "make a file"}]
     row = event_row(conn, event_id)
     assert (row["status"], row["attempts"], row["error"]) == ("done", 2, None)
-    messages = db.thread_messages(conn, "t1")
+    messages = db.conversation_messages(conn, "t1")
     assert [(m["seq"], m["role"], m["event_id"]) for m in messages] == [
         (0, "user", event_id),
         (1, "assistant", event_id),
@@ -533,7 +533,7 @@ def test_failed_turn_leaves_no_messages_and_retry_is_clean(conn, sandbox, tmp_pa
     assert messages[1]["content"][0]["id"] == "toolu_b1"
     assert messages[2]["content"][0]["tool_use_id"] == "toolu_b1"
     assert "second" in messages[2]["content"][0]["content"]
-    assert [a["idem_key"] for a in db.thread_actions(conn, "t1")] == [
+    assert [a["idem_key"] for a in db.conversation_actions(conn, "t1")] == [
         f"{event_id}:1:toolu_a1",
         f"{event_id}:1:toolu_b1",
     ]
@@ -554,7 +554,7 @@ def test_worker_that_lost_its_lease_writes_nothing(conn, tmp_path):
 
     row = event_row(conn, event_id)
     assert (row["status"], row["attempts"]) == ("running", 2)  # untouched: the new owner holds it
-    assert db.thread_messages(conn, "t1") == []
+    assert db.conversation_messages(conn, "t1") == []
     assert len(llm.calls) == 1  # the lease check before the next model call stopped the turn
 
 
@@ -566,13 +566,13 @@ def test_cli_enqueue_worker_once_and_show(conn, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "AnthropicLLM", lambda: FakeLLM([text_response("pong")]))
     monkeypatch.setattr("agent.loop.DEFAULT_RUNS_DIR", tmp_path)
 
-    assert cli.main(["enqueue", "--thread", "cli-thread", "ping"]) == 0
+    assert cli.main(["enqueue", "--conversation", "cli-conversation", "ping"]) == 0
     assert cli.main(["worker", "--once", "--sandbox", "local", "--no-approval"]) == 0
     assert cli.main(["worker", "--once", "--sandbox", "local", "--no-approval"]) == 0
-    assert cli.main(["show", "--thread", "cli-thread"]) == 0
+    assert cli.main(["show", "--conversation", "cli-conversation"]) == 0
 
     out = capsys.readouterr().out
-    assert "enqueued event 1 on thread cli-thread" in out
+    assert "enqueued event 1 on conversation cli-conversation" in out
     assert "no event to process" in out
     assert "event 1: done, attempts=1" in out
     assert "[0] user (event 1): ping" in out
@@ -580,5 +580,75 @@ def test_cli_enqueue_worker_once_and_show(conn, tmp_path, monkeypatch, capsys):
     assert "=== Model calls (1) ===" in out
     assert "step 1 fake-model stop=end_turn" in out
     assert "event total: in=10 out=5 cache_write=0 cache_read=0" in out
-    assert "thread total: in=10 out=5 cache_write=0 cache_read=0" in out
+    assert "conversation total: in=10 out=5 cache_write=0 cache_read=0" in out
     assert "enqueue->claim: " in out and "sandbox wake: n/a" in out
+
+
+def test_cli_thread_flag_is_a_hidden_deprecated_alias(conn, monkeypatch, capsys):
+    from agent import cli
+
+    monkeypatch.setattr(config, "DATABASE_URL", config.TEST_DATABASE_URL)
+
+    assert cli.main(["enqueue", "--thread", "old-flag", "hi"]) == 0
+    captured = capsys.readouterr()
+    assert "enqueued event 1 on conversation old-flag" in captured.out
+    assert "--thread is deprecated; use --conversation" in captured.err
+    assert db.conversation_events(conn, "old-flag")[0]["payload"] == "hi"
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["enqueue", "--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--conversation" in help_text
+    assert "--thread" not in help_text
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["show"])
+    assert exc.value.code == 2
+    assert "required: --conversation" in capsys.readouterr().err
+
+
+def test_schema_renames_thread_columns_in_old_database(conn):
+    conn.execute("DROP TABLE llm_calls, action_log, messages, events CASCADE")
+    # The Stage 3 layout, before thread_id was renamed.
+    conn.execute(
+        """
+        CREATE TABLE events (
+            id BIGSERIAL PRIMARY KEY, thread_id TEXT NOT NULL, payload TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'failed')),
+            lease_until TIMESTAMPTZ, attempts INT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ, error TEXT);
+        CREATE INDEX events_open_idx ON events (id) WHERE status IN ('pending', 'running');
+        CREATE INDEX events_open_thread_idx ON events (thread_id, id) WHERE status IN ('pending', 'running');
+        CREATE TABLE messages (
+            id BIGSERIAL PRIMARY KEY, thread_id TEXT NOT NULL, seq INT NOT NULL, role TEXT NOT NULL,
+            content JSONB NOT NULL, event_id BIGINT REFERENCES events(id),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (thread_id, seq));
+        INSERT INTO events (thread_id, payload, status) VALUES ('old', 'hello', 'done');
+        INSERT INTO messages (thread_id, seq, role, content, event_id) VALUES ('old', 0, 'user', '"hello"', 1);
+        """
+    )
+
+    db.apply_schema(conn)
+    db.apply_schema(conn)  # idempotent once renamed
+
+    columns = {
+        (r["table_name"], r["column_name"])
+        for r in conn.execute(
+            "SELECT table_name, column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name IN ('events', 'messages')"
+        ).fetchall()
+    }
+    assert ("events", "conversation_id") in columns and ("messages", "conversation_id") in columns
+    assert not any(column == "thread_id" for _, column in columns)
+    names = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema() "
+            "UNION SELECT conname FROM pg_constraint WHERE connamespace = current_schema()::regnamespace"
+        ).fetchall()
+    }
+    assert {"events_open_conversation_idx", "messages_conversation_id_seq_key"} <= names
+    assert not any("thread" in name for name in names)
+    assert db.load_history(conn, "old") == [{"role": "user", "content": "hello"}]
+    assert db.conversation_events(conn, "old")[0]["payload"] == "hello"

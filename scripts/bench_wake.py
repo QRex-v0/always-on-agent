@@ -2,7 +2,7 @@
 
     uv run python scripts/bench_wake.py [--cycles 20]
 
-For each mode, a throwaway thread's container is put to sleep and woken
+For each mode, a throwaway conversation's container is put to sleep and woken
 `--cycles` times; the report gives p50/p95 of DockerSandbox.ensure_running()'s
 wake_ms. The container and its workspace are deleted afterwards. Not part of
 the test suite.

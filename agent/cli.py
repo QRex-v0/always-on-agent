@@ -1,9 +1,11 @@
 """Command-line entry point.
 
-    agent run "<task>" [--sandbox local|docker]  one-off task, no database
-    agent enqueue --thread <id> "<text>"         queue an event for a thread
-    agent worker --once | --loop [--sandbox ...] process queued events
-    agent show --thread <id>                    print a thread's history and action log
+    agent run "<task>" [--sandbox local|docker]      one-off task, no database
+    agent enqueue --conversation <id> "<text>"       queue an event for a conversation
+    agent worker --once | --loop [--sandbox ...]     process queued events
+    agent show --conversation <id>                   print a conversation's history and action log
+
+`--thread` is still accepted as a deprecated alias for `--conversation`.
 
 `uv run python -m agent.cli ...` works too. A bare task (no subcommand) means `run`.
 """
@@ -35,10 +37,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Run the agent once on a task (no database).")
     p_run.add_argument("task", help="What the agent should do.")
     _add_agent_options(p_run, default_sandbox="local")
-    p_run.add_argument("--thread", default="run", help="Docker sandbox to use (default: run).")
+    _add_conversation_option(
+        p_run, required=False, default="run", help="Conversation whose Docker sandbox to use (default: run)."
+    )
 
-    p_enqueue = sub.add_parser("enqueue", help="Queue an event for a thread.")
-    p_enqueue.add_argument("--thread", required=True, help="Thread ID.")
+    p_enqueue = sub.add_parser("enqueue", help="Queue an event for a conversation.")
+    _add_conversation_option(p_enqueue, required=True, default=None, help="Conversation ID.")
     p_enqueue.add_argument("text", help="Event payload, given to the agent as a user message.")
 
     p_worker = sub.add_parser("worker", help="Process queued events, one turn per event.")
@@ -48,11 +52,28 @@ def main(argv: list[str] | None = None) -> int:
     p_worker.add_argument("--lease", type=float, default=db.DEFAULT_LEASE_S, help="Lease length in seconds.")
     _add_agent_options(p_worker, default_sandbox="docker")
 
-    p_show = sub.add_parser("show", help="Print a thread's history and action log.")
-    p_show.add_argument("--thread", required=True, help="Thread ID.")
+    p_show = sub.add_parser("show", help="Print a conversation's history and action log.")
+    _add_conversation_option(p_show, required=True, default=None, help="Conversation ID.")
 
     args = parser.parse_args(argv)
+    if getattr(args, "conversation_required", False) and not args.conversation:
+        parser.error(f"{args.command}: the following arguments are required: --conversation")
     return {"run": _cmd_run, "enqueue": _cmd_enqueue, "worker": _cmd_worker, "show": _cmd_show}[args.command](args)
+
+
+class _DeprecatedAlias(argparse.Action):
+    """A hidden old spelling of an option: stores into the new option's dest and warns."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(f"warning: {option_string} is deprecated; use --conversation", file=sys.stderr)
+        setattr(namespace, self.dest, values)
+
+
+def _add_conversation_option(p: argparse.ArgumentParser, *, required: bool, default: str | None, help: str) -> None:
+    # Not argparse-required, so the hidden --thread alias can satisfy it; main() checks instead.
+    p.add_argument("--conversation", default=default, help=help)
+    p.add_argument("--thread", dest="conversation", action=_DeprecatedAlias, help=argparse.SUPPRESS)
+    p.set_defaults(conversation_required=required)
 
 
 def _add_agent_options(p: argparse.ArgumentParser, default_sandbox: str) -> None:
@@ -60,7 +81,7 @@ def _add_agent_options(p: argparse.ArgumentParser, default_sandbox: str) -> None
         "--sandbox",
         choices=("local", "docker"),
         default=default_sandbox,
-        help=f"Where commands run (default: {default_sandbox}). docker: one container per thread, no approval prompt.",
+        help=f"Where commands run (default: {default_sandbox}). docker: one container per conversation, no approval prompt.",
     )
     p.add_argument(
         "--no-approval", action="store_true", help="Local sandbox only: run shell commands without asking first."
@@ -81,7 +102,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     sandbox: Sandbox
     if args.sandbox == "docker":
-        sandbox = DockerSandbox(args.thread)
+        sandbox = DockerSandbox(args.conversation)
         wake = sandbox.ensure_running()
         print(f"sandbox: container {sandbox.name} ({wake.kind} in {wake.wake_ms} ms), workspace {sandbox.root}")
     else:
@@ -112,8 +133,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_enqueue(args: argparse.Namespace) -> int:
     with db.connect() as conn:
         db.apply_schema(conn)
-        event_id = db.enqueue(conn, args.thread, args.text)
-    print(f"enqueued event {event_id} on thread {args.thread}")
+        event_id = db.enqueue(conn, args.conversation, args.text)
+    print(f"enqueued event {event_id} on conversation {args.conversation}")
     return 0
 
 
@@ -128,7 +149,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
 
     sandbox: worker.SandboxSource
     if args.sandbox == "docker":
-        sandbox = lambda thread_id: DockerSandbox(thread_id)  # noqa: E731 - one container per thread
+        sandbox = lambda conversation_id: DockerSandbox(conversation_id)  # noqa: E731 - one container per conversation
     else:
         sandbox = LocalSandbox(require_approval=not args.no_approval)
     llm = AnthropicLLM()
@@ -151,13 +172,13 @@ def _cmd_worker(args: argparse.Namespace) -> int:
 def _cmd_show(args: argparse.Namespace) -> int:
     with db.connect() as conn:
         db.apply_schema(conn)
-        events = db.thread_events(conn, args.thread)
-        messages = db.thread_messages(conn, args.thread)
-        actions = db.thread_actions(conn, args.thread)
-        calls = db.thread_llm_calls(conn, args.thread)
-        totals = db.thread_token_totals(conn, args.thread)
+        events = db.conversation_events(conn, args.conversation)
+        messages = db.conversation_messages(conn, args.conversation)
+        actions = db.conversation_actions(conn, args.conversation)
+        calls = db.conversation_llm_calls(conn, args.conversation)
+        totals = db.conversation_token_totals(conn, args.conversation)
 
-    print(f"=== Thread {args.thread}: {len(events)} event(s) ===")
+    print(f"=== Conversation {args.conversation}: {len(events)} event(s) ===")
     for e in events:
         line = f"event {e['id']}: {e['status']}, attempts={e['attempts']}, payload={_short(e['payload'])}"
         if e["error"]:
@@ -196,7 +217,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
                 f"{_format_tokens(c)}"
             )
         print(f"  event total: {_format_tokens(db.sum_tokens(event_calls))}")
-    print(f"\nthread total: {_format_tokens(totals)}")
+    print(f"\nconversation total: {_format_tokens(totals)}")
     return 0
 
 

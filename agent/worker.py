@@ -17,7 +17,7 @@ log = logging.getLogger(__name__)
 
 POLL_INTERVAL_S = 30.0
 
-# Either one sandbox shared by every thread, or a factory that builds one per thread ID.
+# Either one sandbox shared by every conversation, or a factory that builds one per conversation ID.
 SandboxSource = Sandbox | Callable[[str], Sandbox]
 
 
@@ -93,16 +93,16 @@ def process_one(
     event = db.claim_event(conn, lease_s)
     if event is None:
         return None
-    log.info("event %s (thread %s) claimed, attempt %s", event["id"], event["thread_id"], event["attempts"])
+    log.info("event %s (conversation %s) claimed, attempt %s", event["id"], event["conversation_id"], event["attempts"])
 
     turn_sandbox: Sandbox | None = None
     try:
-        turn_sandbox = _sandbox_for(sandbox, event["thread_id"])
+        turn_sandbox = _sandbox_for(sandbox, event["conversation_id"])
         if hasattr(turn_sandbox, "ensure_running"):
             wake = turn_sandbox.ensure_running()
             db.record_wake(conn, event, wake.wake_ms, wake.kind)
             log.info("event %s sandbox %s in %s ms", event["id"], wake.kind, wake.wake_ms)
-        history = db.load_history(conn, event["thread_id"])
+        history = db.load_history(conn, event["conversation_id"])
         result = loop.run(
             event["payload"],
             turn_sandbox,
@@ -128,10 +128,10 @@ def process_one(
     return event
 
 
-def _sandbox_for(source: SandboxSource, thread_id: str) -> Sandbox:
+def _sandbox_for(source: SandboxSource, conversation_id: str) -> Sandbox:
     # A class has an `exec` attribute too, so check for it before duck-typing.
     if isinstance(source, type) or (callable(source) and not hasattr(source, "exec")):
-        return source(thread_id)
+        return source(conversation_id)
     return source  # type: ignore[return-value]
 
 
