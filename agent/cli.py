@@ -1,8 +1,8 @@
 """Command-line entry point.
 
-    agent run "<task>" [--no-approval]          one-off task, no database
-    agent enqueue --thread <id> "<text>"        queue an event for a thread
-    agent worker --once | --loop                process queued events
+    agent run "<task>" [--sandbox local|docker]  one-off task, no database
+    agent enqueue --thread <id> "<text>"         queue an event for a thread
+    agent worker --once | --loop [--sandbox ...] process queued events
     agent show --thread <id>                    print a thread's history and action log
 
 `uv run python -m agent.cli ...` works too. A bare task (no subcommand) means `run`.
@@ -19,7 +19,7 @@ import anthropic
 from agent import config, db
 from agent.llm import AnthropicLLM
 from agent.loop import run
-from agent.sandbox import LocalSandbox
+from agent.sandbox import HIBERNATE_MODES, DockerSandbox, LocalSandbox, Sandbox
 
 COMMANDS = ("run", "enqueue", "worker", "show")
 
@@ -34,7 +34,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="Run the agent once on a task (no database).")
     p_run.add_argument("task", help="What the agent should do.")
-    _add_agent_options(p_run)
+    _add_agent_options(p_run, default_sandbox="local")
+    p_run.add_argument("--thread", default="run", help="Docker sandbox to use (default: run).")
 
     p_enqueue = sub.add_parser("enqueue", help="Queue an event for a thread.")
     p_enqueue.add_argument("--thread", required=True, help="Thread ID.")
@@ -45,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--once", action="store_true", help="Process one event, then exit.")
     mode.add_argument("--loop", action="store_true", help="Wait for events forever (LISTEN/NOTIFY).")
     p_worker.add_argument("--lease", type=float, default=db.DEFAULT_LEASE_S, help="Lease length in seconds.")
-    _add_agent_options(p_worker)
+    _add_agent_options(p_worker, default_sandbox="docker")
 
     p_show = sub.add_parser("show", help="Print a thread's history and action log.")
     p_show.add_argument("--thread", required=True, help="Thread ID.")
@@ -54,9 +55,23 @@ def main(argv: list[str] | None = None) -> int:
     return {"run": _cmd_run, "enqueue": _cmd_enqueue, "worker": _cmd_worker, "show": _cmd_show}[args.command](args)
 
 
-def _add_agent_options(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--no-approval", action="store_true", help="Run shell commands without asking first.")
+def _add_agent_options(p: argparse.ArgumentParser, default_sandbox: str) -> None:
+    p.add_argument(
+        "--sandbox",
+        choices=("local", "docker"),
+        default=default_sandbox,
+        help=f"Where commands run (default: {default_sandbox}). docker: one container per thread, no approval prompt.",
+    )
+    p.add_argument(
+        "--no-approval", action="store_true", help="Local sandbox only: run shell commands without asking first."
+    )
     p.add_argument("--max-steps", type=int, default=20, help="Maximum model calls per turn (default: 20).")
+    p.add_argument(
+        "--hibernate",
+        choices=HIBERNATE_MODES,
+        default=None,
+        help=f"Docker sandbox only: what to do with the container after a turn (default: {config.SANDBOX_HIBERNATE}).",
+    )
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -64,16 +79,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print("ANTHROPIC_API_KEY is not set. Add it to .env.", file=sys.stderr)
         return 1
 
-    sandbox = LocalSandbox(require_approval=not args.no_approval)
+    sandbox: Sandbox
+    if args.sandbox == "docker":
+        sandbox = DockerSandbox(args.thread)
+        wake = sandbox.ensure_running()
+        print(f"sandbox: container {sandbox.name} ({wake.kind} in {wake.wake_ms} ms), workspace {sandbox.root}")
+    else:
+        sandbox = LocalSandbox(require_approval=not args.no_approval)
+        print(f"sandbox: {sandbox.root}")
     llm = AnthropicLLM()
     print(f"model: {llm.model}")
-    print(f"sandbox: {sandbox.root}")
 
     try:
         result = run(args.task, sandbox, llm, max_steps=args.max_steps)
     except anthropic.APIError as exc:
         print(f"API error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if isinstance(sandbox, DockerSandbox):
+            sandbox.hibernate(args.hibernate)
 
     print("\n=== Final answer ===")
     print(result.final_answer or f"(none; stopped by {result.stop_reason})")
@@ -102,9 +126,13 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         return 1
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-    sandbox = LocalSandbox(require_approval=not args.no_approval)
+    sandbox: worker.SandboxSource
+    if args.sandbox == "docker":
+        sandbox = lambda thread_id: DockerSandbox(thread_id)  # noqa: E731 - one container per thread
+    else:
+        sandbox = LocalSandbox(require_approval=not args.no_approval)
     llm = AnthropicLLM()
-    options: dict[str, Any] = {"lease_s": args.lease, "max_steps": args.max_steps}
+    options: dict[str, Any] = {"lease_s": args.lease, "max_steps": args.max_steps, "hibernate_mode": args.hibernate}
     with db.connect() as conn:
         db.apply_schema(conn)
         if args.once:
@@ -135,6 +163,13 @@ def _cmd_show(args: argparse.Namespace) -> int:
         if e["error"]:
             line += f", error={_short(e['error'])}"
         print(line)
+        claim = (
+            f"{(e['claimed_at'] - e['created_at']).total_seconds() * 1000:.0f} ms"
+            if e["claimed_at"]
+            else "not claimed"
+        )
+        wake = f"{e['sandbox_wake_kind']} in {e['sandbox_wake_ms']} ms" if e["sandbox_wake_kind"] else "n/a"
+        print(f"    enqueue->claim: {claim}, sandbox wake: {wake}")
 
     print(f"\n=== Messages ({len(messages)}) ===")
     for m in messages:

@@ -430,6 +430,71 @@ def test_schema_migrates_old_action_log_columns(conn):
     test_action_log_has_no_token_columns(conn)
 
 
+# Sandbox lifecycle in the worker (no Docker needed)
+class LifecycleSandbox(LocalSandbox):
+    def __init__(self, root, fail_wake: bool = False) -> None:
+        super().__init__(root, require_approval=False)
+        self.fail_wake = fail_wake
+        self.calls: list[str] = []
+
+    def ensure_running(self):
+        from agent.sandbox import WakeResult
+
+        self.calls.append("wake")
+        if self.fail_wake:
+            raise RuntimeError("docker daemon gone")
+        return WakeResult(wake_ms=42, kind="started")
+
+    def hibernate(self, mode=None) -> None:
+        self.calls.append(f"hibernate:{mode}")
+
+
+def test_worker_uses_one_sandbox_per_thread_and_hibernates(conn, tmp_path):
+    made: dict[str, LifecycleSandbox] = {}
+
+    def factory(thread_id: str) -> LifecycleSandbox:
+        made[thread_id] = LifecycleSandbox(tmp_path / thread_id)
+        return made[thread_id]
+
+    event_id = db.enqueue(conn, "t1", "hi")
+    process_one(conn, factory, FakeLLM([text_response("hello")]), runs_dir=tmp_path, hibernate_mode="pause")
+
+    assert list(made) == ["t1"]
+    assert made["t1"].calls == ["wake", "hibernate:pause"]
+    row = event_row(conn, event_id)
+    assert (row["status"], row["sandbox_wake_ms"], row["sandbox_wake_kind"]) == ("done", 42, "started")
+
+
+def test_worker_hibernates_after_failed_turn(conn, tmp_path):
+    sandbox = LifecycleSandbox(tmp_path / "ws")
+    event_id = db.enqueue(conn, "t1", "hi")
+
+    process_one(conn, lambda _thread: sandbox, FailingLLM(), runs_dir=tmp_path)
+
+    assert sandbox.calls == ["wake", "hibernate:None"]
+    assert event_row(conn, event_id)["status"] == "pending"
+
+
+def test_failed_wake_releases_event(conn, tmp_path):
+    sandbox = LifecycleSandbox(tmp_path / "ws", fail_wake=True)
+    event_id = db.enqueue(conn, "t1", "hi")
+
+    process_one(conn, lambda _thread: sandbox, FakeLLM([]), runs_dir=tmp_path)
+
+    row = event_row(conn, event_id)
+    assert (row["status"], row["error"]) == ("pending", "RuntimeError: docker daemon gone")
+    assert sandbox.calls == ["wake", "hibernate:None"]
+
+
+def test_claim_records_claimed_at(conn):
+    event_id = db.enqueue(conn, "t1", "hi")
+    assert event_row(conn, event_id)["claimed_at"] is None
+    db.claim_event(conn)
+    row = event_row(conn, event_id)
+    assert row["claimed_at"] is not None
+    assert row["claimed_at"] >= row["created_at"]
+
+
 # Retry after a failure mid-turn
 def test_failed_turn_leaves_no_messages_and_retry_is_clean(conn, sandbox, tmp_path):
     class RaisesOnSecondCall(FakeLLM):
@@ -502,8 +567,8 @@ def test_cli_enqueue_worker_once_and_show(conn, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("agent.loop.DEFAULT_RUNS_DIR", tmp_path)
 
     assert cli.main(["enqueue", "--thread", "cli-thread", "ping"]) == 0
-    assert cli.main(["worker", "--once", "--no-approval"]) == 0
-    assert cli.main(["worker", "--once", "--no-approval"]) == 0
+    assert cli.main(["worker", "--once", "--sandbox", "local", "--no-approval"]) == 0
+    assert cli.main(["worker", "--once", "--sandbox", "local", "--no-approval"]) == 0
     assert cli.main(["show", "--thread", "cli-thread"]) == 0
 
     out = capsys.readouterr().out
@@ -516,3 +581,4 @@ def test_cli_enqueue_worker_once_and_show(conn, tmp_path, monkeypatch, capsys):
     assert "step 1 fake-model stop=end_turn" in out
     assert "event total: in=10 out=5 cache_write=0 cache_read=0" in out
     assert "thread total: in=10 out=5 cache_write=0 cache_read=0" in out
+    assert "enqueue->claim: " in out and "sandbox wake: n/a" in out

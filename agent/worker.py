@@ -2,6 +2,7 @@
 
 import logging
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,9 @@ from agent.sandbox import Sandbox
 log = logging.getLogger(__name__)
 
 POLL_INTERVAL_S = 30.0
+
+# Either one sandbox shared by every thread, or a factory that builds one per thread ID.
+SandboxSource = Sandbox | Callable[[str], Sandbox]
 
 
 class ActionLogObserver:
@@ -70,14 +74,19 @@ class ActionLogObserver:
 
 def process_one(
     conn: psycopg.Connection,
-    sandbox: Sandbox,
+    sandbox: SandboxSource,
     llm: LLM,
     *,
     lease_s: float = db.DEFAULT_LEASE_S,
     max_steps: int = 20,
     runs_dir: Path | None = None,
+    hibernate_mode: str | None = None,
 ) -> dict[str, Any] | None:
-    """Claim one event and run its turn. Returns the claimed event, or None if there was nothing to do."""
+    """Claim one event and run its turn. Returns the claimed event, or None if there was nothing to do.
+
+    A sandbox with ensure_running()/hibernate() (DockerSandbox) is woken before the
+    turn and put back to sleep after it, whether the turn succeeded or not.
+    """
     for event_id in db.fail_exhausted(conn):
         log.warning("event %s failed: lease expired after %s attempts", event_id, db.MAX_ATTEMPTS)
 
@@ -86,11 +95,17 @@ def process_one(
         return None
     log.info("event %s (thread %s) claimed, attempt %s", event["id"], event["thread_id"], event["attempts"])
 
+    turn_sandbox: Sandbox | None = None
     try:
+        turn_sandbox = _sandbox_for(sandbox, event["thread_id"])
+        if hasattr(turn_sandbox, "ensure_running"):
+            wake = turn_sandbox.ensure_running()
+            db.record_wake(conn, event, wake.wake_ms, wake.kind)
+            log.info("event %s sandbox %s in %s ms", event["id"], wake.kind, wake.wake_ms)
         history = db.load_history(conn, event["thread_id"])
         result = loop.run(
             event["payload"],
-            sandbox,
+            turn_sandbox,
             llm,
             max_steps=max_steps,
             runs_dir=runs_dir or loop.DEFAULT_RUNS_DIR,
@@ -106,9 +121,27 @@ def process_one(
         if not isinstance(exc, Exception):
             raise
         return event
+    finally:
+        _hibernate_quietly(turn_sandbox, hibernate_mode, event["id"])
 
     log.info("event %s done: %s steps, stop=%s", event["id"], result.steps, result.stop_reason)
     return event
+
+
+def _sandbox_for(source: SandboxSource, thread_id: str) -> Sandbox:
+    # A class has an `exec` attribute too, so check for it before duck-typing.
+    if isinstance(source, type) or (callable(source) and not hasattr(source, "exec")):
+        return source(thread_id)
+    return source  # type: ignore[return-value]
+
+
+def _hibernate_quietly(sandbox: Sandbox | None, mode: str | None, event_id: int) -> None:
+    if sandbox is None or not hasattr(sandbox, "hibernate"):
+        return
+    try:
+        sandbox.hibernate(mode)
+    except Exception as exc:  # noqa: BLE001 - the turn's outcome is already recorded; a stuck container is not fatal
+        log.error("event %s: sandbox hibernate failed: %s: %s", event_id, type(exc).__name__, exc)
 
 
 def _release_quietly(conn: psycopg.Connection, event: dict[str, Any], error: str) -> str:
@@ -120,7 +153,7 @@ def _release_quietly(conn: psycopg.Connection, event: dict[str, Any], error: str
     return status or "lease lost"
 
 
-def drain(conn: psycopg.Connection, sandbox: Sandbox, llm: LLM, **kwargs: Any) -> int:
+def drain(conn: psycopg.Connection, sandbox: SandboxSource, llm: LLM, **kwargs: Any) -> int:
     processed = 0
     while process_one(conn, sandbox, llm, **kwargs) is not None:
         processed += 1
@@ -130,7 +163,7 @@ def drain(conn: psycopg.Connection, sandbox: Sandbox, llm: LLM, **kwargs: Any) -
 def run_forever(
     conn: psycopg.Connection,
     listen_conn: psycopg.Connection,
-    sandbox: Sandbox,
+    sandbox: SandboxSource,
     llm: LLM,
     *,
     poll_interval_s: float = POLL_INTERVAL_S,

@@ -56,6 +56,7 @@ def claim_event(conn: psycopg.Connection, lease_s: float = DEFAULT_LEASE_S) -> d
             """
             UPDATE events
                SET status = 'running',
+                   claimed_at = now(),
                    lease_until = now() + make_interval(secs => %s),
                    attempts = attempts + 1
              WHERE id = (
@@ -100,6 +101,19 @@ def renew_lease(conn: psycopg.Connection, event: dict[str, Any], lease_s: float 
              WHERE id = %s AND status = 'running' AND attempts = %s
             """,
             (float(lease_s), event["id"], event["attempts"]),
+        )
+        if cur.rowcount != 1:
+            raise LeaseLostError(f"event {event['id']} attempt {event['attempts']} no longer holds its lease")
+
+
+def record_wake(conn: psycopg.Connection, event: dict[str, Any], wake_ms: int, kind: str) -> None:
+    with conn.transaction():
+        cur = conn.execute(
+            """
+            UPDATE events SET sandbox_wake_ms = %s, sandbox_wake_kind = %s
+             WHERE id = %s AND status = 'running' AND attempts = %s
+            """,
+            (wake_ms, kind, event["id"], event["attempts"]),
         )
         if cur.rowcount != 1:
             raise LeaseLostError(f"event {event['id']} attempt {event['attempts']} no longer holds its lease")

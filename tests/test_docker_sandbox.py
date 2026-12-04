@@ -1,0 +1,253 @@
+"""DockerSandbox tests. They need a running Docker daemon and the sandbox image; otherwise they skip."""
+
+import json
+import subprocess
+import time
+import uuid
+
+import pytest
+from anthropic.types import TextBlock
+
+from agent import config, db
+from agent.sandbox import DockerSandbox, PathOutsideSandboxError, sanitize_thread_id
+from agent.worker import process_one
+from test_loop import FakeLLM, bash_call, make_response
+
+
+def _docker_skip_reason() -> str | None:
+    try:
+        info = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True, timeout=20)
+    except FileNotFoundError:
+        return "Docker unavailable: the docker CLI is not on PATH"
+    except subprocess.TimeoutExpired:
+        return "Docker unavailable: docker info timed out"
+    if info.returncode != 0:
+        return f"Docker daemon not reachable: {info.stderr.strip()[:200]}"
+    image = subprocess.run(["docker", "image", "inspect", config.SANDBOX_IMAGE], capture_output=True, timeout=20)
+    if image.returncode != 0:
+        return f"sandbox image {config.SANDBOX_IMAGE} not present; run: docker pull {config.SANDBOX_IMAGE}"
+    return None
+
+
+_SKIP_REASON = _docker_skip_reason()
+needs_docker = pytest.mark.skipif(_SKIP_REASON is not None, reason=_SKIP_REASON or "")
+
+
+@pytest.fixture
+def make_sandbox(tmp_path):
+    created: list[DockerSandbox] = []
+
+    def make(label: str) -> DockerSandbox:
+        sandbox = DockerSandbox(f"test-{uuid.uuid4().hex[:8]}-{label}", workspaces_dir=tmp_path / "workspaces")
+        created.append(sandbox)
+        return sandbox
+
+    yield make
+    for sandbox in created:
+        sandbox.remove()
+
+
+def _container_cmdlines(name: str) -> list[str]:
+    # The image has no `ps` (procps isn't installed), so read /proc directly.
+    script = 'for p in /proc/[0-9]*; do tr "\\0" " " < "$p/cmdline"; echo; done'
+    out = subprocess.run(["docker", "exec", name, "sh", "-c", script], capture_output=True, text=True, check=True)
+    return [line.strip() for line in out.stdout.splitlines() if line.strip()]
+
+
+def _inspect(name: str) -> dict:
+    out = subprocess.run(["docker", "container", "inspect", name], capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)[0]
+
+
+def test_sanitize_thread_id():
+    assert sanitize_thread_id("thread-1_a.b") == "thread-1_a.b"
+    assert sanitize_thread_id("a/b") != sanitize_thread_id("a:b")
+    for unsafe in ("a/b", "../../etc", "..", "user@example.com", "x" * 200, "日本"):
+        slug = sanitize_thread_id(unsafe)
+        assert "/" not in slug and slug not in (".", "..")
+        assert len(slug) <= 63
+        assert sanitize_thread_id(unsafe) == slug  # stable
+
+
+# (a)
+@needs_docker
+def test_threads_are_isolated(make_sandbox):
+    a, b = make_sandbox("a"), make_sandbox("b")
+    a.ensure_running()
+    b.ensure_running()
+
+    assert a.exec("echo from-a > a.txt").exit_code == 0
+    assert a.exec("cat a.txt").stdout == "from-a\n"
+    assert (a.root / "a.txt").read_text() == "from-a\n"
+
+    seen_from_b = b.exec("ls -A /workspace; cat a.txt")
+    assert seen_from_b.exit_code != 0
+    assert "a.txt" not in seen_from_b.stdout
+    with pytest.raises(FileNotFoundError):
+        b.read_file("a.txt")
+
+
+# (b)
+@needs_docker
+def test_no_secrets_in_container(make_sandbox, monkeypatch):
+    monkeypatch.setenv("FAKE_PROVIDER_API_KEY", "should-not-leak")
+    monkeypatch.setenv("FAKE_TOKEN", "should-not-leak")
+    sandbox = make_sandbox("env")
+    sandbox.ensure_running()
+
+    result = sandbox.exec("env")
+    assert result.exit_code == 0
+    names = [line.split("=", 1)[0] for line in result.stdout.splitlines() if "=" in line]
+    # Plain booleans so a failure can't print the env dump.
+    leaked = [n for n in names if any(word in n.upper() for word in ("KEY", "TOKEN", "SECRET"))]
+    assert leaked == []
+    assert "should-not-leak" not in result.stdout
+
+    listing = sandbox.exec("ls -A /workspace; test ! -e /workspace/.env && echo no-env-file")
+    assert listing.stdout.strip() == "no-env-file"
+
+
+# (c)
+@needs_docker
+def test_timeout_kills_processes_inside_container(make_sandbox):
+    sandbox = make_sandbox("timeout")
+    sandbox.ensure_running()
+
+    started = time.monotonic()
+    result = sandbox.exec("sleep 30 & sleep 30; wait", timeout_s=1)
+    elapsed = time.monotonic() - started
+
+    time.sleep(0.2)
+    survivors = [cmd for cmd in _container_cmdlines(sandbox.name) if cmd.startswith("sleep 30")]
+    assert survivors == []
+    assert result.exit_code == -1
+    assert "timed out after 1s" in result.stderr
+    assert elapsed < 5
+
+
+# (d)
+@needs_docker
+def test_gnu_sed_in_place(make_sandbox):
+    sandbox = make_sandbox("sed")
+    sandbox.ensure_running()
+    sandbox.write_file("f", "a\n")
+
+    result = sandbox.exec("sed -i 's/a/b/' f")
+
+    assert result.exit_code == 0, result.stderr
+    assert sandbox.read_file("f") == "b\n"
+
+
+# (e)
+@needs_docker
+def test_lifecycle_wake_kinds(make_sandbox):
+    sandbox = make_sandbox("life")
+
+    assert sandbox.ensure_running().kind == "created"
+    assert sandbox.ensure_running().kind == "already_running"
+
+    sandbox.hibernate("stop")
+    assert sandbox.status() == "exited"
+    wake = sandbox.ensure_running()
+    assert wake.kind == "started"
+    assert wake.wake_ms >= 0
+
+    sandbox.hibernate("pause")
+    assert sandbox.status() == "paused"
+    assert sandbox.ensure_running().kind == "unpaused"
+
+    sandbox.hibernate("none")
+    assert sandbox.ensure_running().kind == "already_running"
+
+    sandbox.write_file("keep.txt", "kept")
+    sandbox.remove()
+    assert sandbox.status() is None
+    assert sandbox.ensure_running().kind == "created"
+    assert sandbox.exec("cat keep.txt").stdout == "kept"  # the workspace outlives the container
+
+    with pytest.raises(ValueError):
+        sandbox.hibernate("freeze")
+
+
+@needs_docker
+def test_container_limits_and_no_network(make_sandbox):
+    sandbox = make_sandbox("limits")
+    sandbox.ensure_running()
+
+    info = _inspect(sandbox.name)
+    host = info["HostConfig"]
+    assert host["NetworkMode"] == "none"
+    assert host["Memory"] == 1024**3
+    assert host["NanoCpus"] == 1_000_000_000
+    assert host["PidsLimit"] == 256
+    assert info["Config"]["Cmd"] == ["sleep", "infinity"]
+    image_env = json.loads(
+        subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{json .Config.Env}}", config.SANDBOX_IMAGE],
+            capture_output=True, text=True, check=True,
+        ).stdout
+    )
+    assert sorted(info["Config"]["Env"]) == sorted(image_env)  # nothing added by us
+
+    probe = sandbox.exec("python -c \"import socket; socket.create_connection(('1.1.1.1', 53), 2)\"")
+    assert probe.exit_code != 0
+
+
+@needs_docker
+def test_file_tools_stay_confined(make_sandbox, tmp_path):
+    sandbox = make_sandbox("paths")
+    sandbox.ensure_running()
+    (tmp_path / "secret.txt").write_text("top secret")
+
+    with pytest.raises(PathOutsideSandboxError):
+        sandbox.read_file("../secret.txt")
+    with pytest.raises(PathOutsideSandboxError):
+        sandbox.write_file("../../x.txt", "x")
+    # A symlink the model creates inside the container must not let file tools escape on the host.
+    assert sandbox.exec(f"ln -s {tmp_path / 'secret.txt'} link && ln -s /etc/passwd pw").exit_code == 0
+    for link in ("link", "pw"):
+        with pytest.raises(PathOutsideSandboxError):
+            sandbox.read_file(link)
+
+
+@needs_docker
+def test_worker_wakes_and_hibernates_thread_container(tmp_path):
+    with db.connect(config.TEST_DATABASE_URL) as conn:
+        db.apply_schema(conn)
+        conn.execute("TRUNCATE llm_calls, action_log, messages, events RESTART IDENTITY CASCADE")
+        thread_id = f"test-{uuid.uuid4().hex[:8]}-worker"
+        sandboxes: list[DockerSandbox] = []
+
+        def factory(tid: str) -> DockerSandbox:
+            sandboxes.append(DockerSandbox(tid, workspaces_dir=tmp_path / "workspaces"))
+            return sandboxes[-1]
+
+        try:
+            first = db.enqueue(conn, thread_id, "write a file")
+            llm = FakeLLM(
+                [
+                    make_response(bash_call("toolu_1", "echo hi > out.txt && hostname"), stop_reason="tool_use"),
+                    make_response(TextBlock(type="text", text="done"), stop_reason="end_turn"),
+                ]
+            )
+            process_one(conn, factory, llm, runs_dir=tmp_path, hibernate_mode="stop")
+
+            row = conn.execute("SELECT * FROM events WHERE id = %s", (first,)).fetchone()
+            assert row["status"] == "done"
+            assert row["sandbox_wake_kind"] == "created"
+            assert row["sandbox_wake_ms"] > 0
+            assert row["claimed_at"] >= row["created_at"]
+            assert sandboxes[0].status() == "exited"
+            assert (sandboxes[0].root / "out.txt").read_text() == "hi\n"
+            action = conn.execute("SELECT status, result FROM action_log").fetchone()
+            assert action["status"] == "done" and "exit_code: 0" in action["result"]
+
+            second = db.enqueue(conn, thread_id, "again")
+            process_one(conn, factory, FakeLLM([make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn")]), runs_dir=tmp_path, hibernate_mode="pause")
+            row = conn.execute("SELECT * FROM events WHERE id = %s", (second,)).fetchone()
+            assert row["sandbox_wake_kind"] == "started"
+            assert sandboxes[1].name == sandboxes[0].name
+            assert sandboxes[1].status() == "paused"
+        finally:
+            for sandbox in sandboxes[:1]:
+                sandbox.remove()

@@ -17,6 +17,11 @@ CREATE INDEX IF NOT EXISTS events_open_idx ON events (id) WHERE status IN ('pend
 -- Serves the "earlier open event on the same thread" check in claim_event.
 CREATE INDEX IF NOT EXISTS events_open_thread_idx ON events (thread_id, id) WHERE status IN ('pending', 'running');
 
+ALTER TABLE events
+    ADD COLUMN IF NOT EXISTS claimed_at        TIMESTAMPTZ,  -- latest claim; claimed_at - created_at is wake-up latency
+    ADD COLUMN IF NOT EXISTS sandbox_wake_ms   INT,
+    ADD COLUMN IF NOT EXISTS sandbox_wake_kind TEXT;         -- created | started | unpaused | already_running
+
 CREATE TABLE IF NOT EXISTS messages (
     id         BIGSERIAL PRIMARY KEY,
     thread_id  TEXT NOT NULL,

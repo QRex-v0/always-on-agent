@@ -1,17 +1,22 @@
 """Sandboxes: where the agent runs commands and reads or writes files."""
 
+import hashlib
 import os
+import re
 import signal
 import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
+from agent import config
 from agent.config import PROJECT_ROOT
 
 DEFAULT_ROOT = PROJECT_ROOT / "workspace"
+DEFAULT_WORKSPACES_DIR = PROJECT_ROOT / "data" / "workspaces"
+CONTAINER_WORKDIR = "/workspace"
 
 # The only environment variables passed to commands. Everything else (including
 # the API keys config.py loads from .env) stays out of reach of the model.
@@ -96,19 +101,12 @@ class LocalSandbox:
         return ExecResult(proc.returncode, stdout, stderr, _ms_since(start))
 
     def read_file(self, path: str) -> str:
-        return self._resolve(path).read_text(encoding="utf-8")
+        return _confined(self.root, path).read_text(encoding="utf-8")
 
     def write_file(self, path: str, content: str) -> None:
-        target = self._resolve(path)
+        target = _confined(self.root, path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-
-    def _resolve(self, path: str) -> Path:
-        # resolve() follows symlinks and "..", so this also catches links that point out.
-        candidate = (self.root / path).resolve()
-        if not candidate.is_relative_to(self.root):
-            raise PathOutsideSandboxError(f"path escapes sandbox root: {path}")
-        return candidate
 
     def _approve(self, cmd: str) -> bool:
         print(f"\n[approval] command to run in {self.root}:\n  $ {cmd}")
@@ -117,6 +115,14 @@ class LocalSandbox:
         except EOFError:
             return False
         return answer.strip().lower() in {"y", "yes"}
+
+
+def _confined(root: Path, path: str) -> Path:
+    # resolve() follows symlinks and "..", so this also catches links that point out.
+    candidate = (root / path).resolve()
+    if not candidate.is_relative_to(root):
+        raise PathOutsideSandboxError(f"path escapes sandbox root: {path}")
+    return candidate
 
 
 def _scrubbed_env() -> dict[str, str]:
@@ -132,3 +138,177 @@ def _kill_process_group(pgid: int) -> None:
 
 def _ms_since(start: float) -> int:
     return round((time.perf_counter() - start) * 1000)
+
+
+class WakeResult(NamedTuple):
+    wake_ms: int
+    kind: str  # 'created' | 'started' | 'unpaused' | 'already_running'
+
+
+HIBERNATE_MODES = ("stop", "pause", "none")
+# Name and directory characters accepted unchanged; anything else is replaced.
+_SAFE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}")
+# Environment for commands inside the container. `env -i` drops everything the
+# image sets (python images ship GPG_KEY, for example), so this is the whole env.
+_CONTAINER_ENV = ("PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "HOME=/workspace")
+_HOST_TIMEOUT_GRACE_S = 5
+_DOCKER_CMD_TIMEOUT_S = 120  # create/start/stop; a first `docker run` may pull the image
+
+
+def sanitize_thread_id(thread_id: str) -> str:
+    """Map a thread ID to a string safe for a container name and a directory name.
+
+    Safe IDs pass through unchanged. Others are rewritten and get a hash suffix, so
+    two IDs that rewrite to the same text (`a/b`, `a:b`) still map to different names.
+    """
+    if _SAFE_ID.fullmatch(thread_id) and thread_id not in (".", ".."):
+        return thread_id
+    cleaned = re.sub(r"[^a-zA-Z0-9_.-]", "-", thread_id).strip(".-")[:40] or "thread"
+    digest = hashlib.sha256(thread_id.encode()).hexdigest()[:10]
+    return f"{cleaned}-{digest}"
+
+
+class DockerSandbox:
+    """One long-lived container per thread, with the thread's workspace bind-mounted at /workspace.
+
+    The container is the safety boundary: no network (by default), resource limits,
+    and no host environment, so commands run without an approval prompt.
+    """
+
+    def __init__(
+        self,
+        thread_id: str,
+        *,
+        image: str | None = None,
+        network: str | None = None,
+        workspaces_dir: Path = DEFAULT_WORKSPACES_DIR,
+    ) -> None:
+        self.thread_id = thread_id
+        slug = sanitize_thread_id(thread_id)
+        self.name = f"aoa-{slug}"
+        self.image = image or config.SANDBOX_IMAGE
+        self.network = network or config.SANDBOX_NETWORK
+        self.root = (Path(workspaces_dir) / slug).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def exec(self, cmd: str, timeout_s: int = 60) -> ExecResult:
+        argv = [
+            "docker", "exec", "-w", CONTAINER_WORKDIR, self.name,
+            "env", "-i", *_CONTAINER_ENV,
+            # Killing the host-side `docker exec` client leaves the process running in
+            # the container, so the limit is enforced in there. Without --foreground,
+            # timeout signals its whole process group, which catches `sleep 30 &` too.
+            "timeout", "-s", "KILL", str(timeout_s),
+            "sh", "-c", cmd,
+        ]
+        start = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s + _HOST_TIMEOUT_GRACE_S,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return ExecResult(
+                exit_code=-1,
+                stdout=_as_text(exc.stdout),
+                stderr=f"timed out after {timeout_s}s (docker exec did not return)",
+                duration_ms=_ms_since(start),
+            )
+        duration_ms = _ms_since(start)
+        stderr = proc.stderr
+        if proc.returncode == 128 + signal.SIGKILL and duration_ms >= timeout_s * 1000:
+            return ExecResult(-1, proc.stdout, (stderr + f"\ntimed out after {timeout_s}s").lstrip(), duration_ms)
+        return ExecResult(proc.returncode, proc.stdout, stderr, duration_ms)
+
+    def read_file(self, path: str) -> str:
+        return _confined(self.root, path).read_text(encoding="utf-8")
+
+    def write_file(self, path: str, content: str) -> None:
+        target = _confined(self.root, path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    def status(self) -> str | None:
+        """Docker's container state ('running', 'paused', 'exited', ...), or None if it doesn't exist."""
+        proc = _docker("container", "inspect", "--format", "{{.State.Status}}", self.name, check=False)
+        if proc.returncode != 0:
+            if "no such container" in proc.stderr.lower():
+                return None
+            raise DockerError(f"docker inspect {self.name} failed: {proc.stderr.strip()}")
+        return proc.stdout.strip()
+
+    def ensure_running(self) -> WakeResult:
+        start = time.perf_counter()
+        state = self.status()
+        if state is None:
+            self._create()
+            kind = "created"
+        elif state == "running":
+            kind = "already_running"
+        elif state == "paused":
+            _docker("unpause", self.name)
+            kind = "unpaused"
+        else:  # created, exited, dead
+            _docker("start", self.name)
+            kind = "started"
+        return WakeResult(_ms_since(start), kind)
+
+    def hibernate(self, mode: str | None = None) -> None:
+        mode = mode or config.SANDBOX_HIBERNATE
+        if mode not in HIBERNATE_MODES:
+            raise ValueError(f"unknown hibernate mode {mode!r}; expected one of {HIBERNATE_MODES}")
+        if mode == "none":
+            return
+        state = self.status()
+        if mode == "pause" and state == "running":
+            _docker("pause", self.name)
+        elif mode == "stop" and state in ("running", "paused"):
+            # --init makes tini PID 1, so SIGTERM ends `sleep infinity` without the grace wait.
+            _docker("stop", "--time", "2", self.name)
+
+    def remove(self) -> None:
+        """Delete the container (the workspace directory on the host is kept)."""
+        _docker("rm", "--force", self.name, check=False)
+
+    def _create(self) -> None:
+        _docker(
+            "run", "--detach", "--init",
+            "--name", self.name,
+            "--label", "always-on-agent.thread",
+            "--network", self.network,
+            "--memory", "1g",
+            "--cpus", "1",
+            "--pids-limit", "256",
+            "--volume", f"{self.root}:{CONTAINER_WORKDIR}",
+            "--workdir", CONTAINER_WORKDIR,
+            self.image,
+            "sleep", "infinity",
+        )
+
+
+class DockerError(RuntimeError):
+    pass
+
+
+def _docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        ["docker", *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_DOCKER_CMD_TIMEOUT_S,
+    )
+    if check and proc.returncode != 0:
+        raise DockerError(f"docker {args[0]} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+    return proc
+
+
+def _as_text(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    return data if isinstance(data, str) else data.decode("utf-8", errors="replace")

@@ -36,3 +36,6 @@ DAILY_BUDGET_USD: float = _get_float("DAILY_BUDGET_USD", 5.0)
 AGENT_MODEL: str = _get_str("AGENT_MODEL") or "claude-sonnet-5-5"
 DATABASE_URL: str = _get_str("DATABASE_URL") or "postgresql:///always_on_agent"
 TEST_DATABASE_URL: str = _get_str("TEST_DATABASE_URL") or "postgresql:///always_on_agent_test"
+SANDBOX_IMAGE: str = _get_str("SANDBOX_IMAGE") or "python:3.12-slim"
+SANDBOX_NETWORK: str = _get_str("SANDBOX_NETWORK") or "none"
+SANDBOX_HIBERNATE: str = _get_str("SANDBOX_HIBERNATE") or "stop"
