@@ -14,6 +14,8 @@ class LLMResponse:
     raw: Message
     input_tokens: int
     output_tokens: int
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
 
 
 class LLM(Protocol):
@@ -49,8 +51,11 @@ class AnthropicLLM:
             messages=messages,
             tools=tools,
         )
+        usage = raw.usage
         return LLMResponse(
             raw=raw,
-            input_tokens=raw.usage.input_tokens,
-            output_tokens=raw.usage.output_tokens,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cache_creation_input_tokens=getattr(usage, "cache_creation_input_tokens", None) or 0,
+            cache_read_input_tokens=getattr(usage, "cache_read_input_tokens", None) or 0,
         )

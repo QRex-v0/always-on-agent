@@ -116,6 +116,8 @@ def run(
                 "tool_results": tool_results,
                 "input_tokens": response.input_tokens,
                 "output_tokens": response.output_tokens,
+                "cache_creation_input_tokens": response.cache_creation_input_tokens,
+                "cache_read_input_tokens": response.cache_read_input_tokens,
                 "latency_ms": latency_ms,
             },
         )

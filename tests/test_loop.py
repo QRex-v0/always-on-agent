@@ -4,13 +4,13 @@ from typing import Any
 
 from anthropic.types import Message, TextBlock, ToolUseBlock, Usage
 
-from agent.llm import LLMResponse
+from agent.llm import AnthropicLLM, LLMResponse
 from agent.loop import MAX_TOOL_OUTPUT_CHARS, run, truncate
 from agent.sandbox import LocalSandbox
 
 
-def make_response(*blocks: Any, stop_reason: str, input_tokens: int = 10, output_tokens: int = 5) -> LLMResponse:
-    raw = Message(
+def make_message(*blocks: Any, stop_reason: str, usage: Usage) -> Message:
+    return Message(
         id="msg_fake",
         type="message",
         role="assistant",
@@ -18,9 +18,31 @@ def make_response(*blocks: Any, stop_reason: str, input_tokens: int = 10, output
         content=list(blocks),
         stop_reason=stop_reason,
         stop_sequence=None,
-        usage=Usage(input_tokens=input_tokens, output_tokens=output_tokens),
+        usage=usage,
     )
-    return LLMResponse(raw=raw, input_tokens=input_tokens, output_tokens=output_tokens)
+
+
+def make_response(
+    *blocks: Any,
+    stop_reason: str,
+    input_tokens: int = 10,
+    output_tokens: int = 5,
+    cache_creation_input_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+) -> LLMResponse:
+    usage = Usage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_creation_input_tokens=cache_creation_input_tokens,
+        cache_read_input_tokens=cache_read_input_tokens,
+    )
+    return LLMResponse(
+        raw=make_message(*blocks, stop_reason=stop_reason, usage=usage),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_creation_input_tokens=cache_creation_input_tokens,
+        cache_read_input_tokens=cache_read_input_tokens,
+    )
 
 
 def bash_call(tool_id: str, command: str) -> ToolUseBlock:
@@ -54,12 +76,14 @@ def test_one_tool_call_then_end_turn(tmp_path):
                 stop_reason="tool_use",
                 input_tokens=100,
                 output_tokens=20,
+                cache_creation_input_tokens=50,
             ),
             make_response(
                 TextBlock(type="text", text="It printed hello."),
                 stop_reason="end_turn",
                 input_tokens=150,
                 output_tokens=8,
+                cache_read_input_tokens=40,
             ),
         ]
     )
@@ -89,8 +113,12 @@ def test_one_tool_call_then_end_turn(tmp_path):
         "tool_results",
         "input_tokens",
         "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
         "latency_ms",
     }
+    assert (first["cache_creation_input_tokens"], first["cache_read_input_tokens"]) == (50, 0)
+    assert (records[1]["cache_creation_input_tokens"], records[1]["cache_read_input_tokens"]) == (0, 40)
     assert first["model_output"]["tool_calls"] == [
         {"id": "toolu_1", "name": "bash", "input": {"command": "echo hello"}}
     ]
@@ -142,3 +170,39 @@ def test_truncate_keeps_head_and_tail():
     assert out.endswith("T" * 100)
     assert "[... truncated" in out
     assert truncate("short") == "short"
+
+class _FakeClient:
+    """Stands in for anthropic.Anthropic; returns one canned Message."""
+
+    def __init__(self, message: Message) -> None:
+        self._message = message
+        self.messages = self
+
+    def create(self, **_: Any) -> Message:
+        return self._message
+
+
+def test_anthropic_llm_cache_usage_defaults_to_zero():
+    message = make_message(
+        TextBlock(type="text", text="hi"),
+        stop_reason="end_turn",
+        usage=Usage(input_tokens=7, output_tokens=2),  # cache fields absent -> None
+    )
+    response = AnthropicLLM(model="fake-model", client=_FakeClient(message)).complete("", [], [])
+    assert (response.input_tokens, response.output_tokens) == (7, 2)
+    assert (response.cache_creation_input_tokens, response.cache_read_input_tokens) == (0, 0)
+
+
+def test_anthropic_llm_cache_usage_passed_through():
+    message = make_message(
+        TextBlock(type="text", text="hi"),
+        stop_reason="end_turn",
+        usage=Usage(
+            input_tokens=7,
+            output_tokens=2,
+            cache_creation_input_tokens=300,
+            cache_read_input_tokens=1200,
+        ),
+    )
+    response = AnthropicLLM(model="fake-model", client=_FakeClient(message)).complete("", [], [])
+    assert (response.cache_creation_input_tokens, response.cache_read_input_tokens) == (300, 1200)
