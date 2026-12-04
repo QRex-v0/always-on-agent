@@ -1,89 +1,122 @@
 # always-on-agent
 
-## Setup
+## What it is
 
-1. Install dependencies (requires [uv](https://docs.astral.sh/uv/)):
+An always-on coding agent built from the pattern in Lee Robinson's Stanford CS146S talk "How always-on agents work": an event wakes the agent, it runs one turn and stops, its sandbox goes back to sleep, and all state lives in a database. Nothing stays in memory between events, so the worker process can exit, crash, or move at any time without losing a conversation.
 
-   ```sh
-   uv sync
-   ```
+## Architecture
 
-2. Create your local env file and fill in the keys you have:
-
-   ```sh
-   cp .env.example .env
-   ```
-
-   Any key left empty is treated as unset. `DAILY_BUDGET_USD` defaults to `5.0`.
-
-3. Verify your keys. This calls only the free "list models" endpoints, so it costs no tokens:
-
-   ```sh
-   uv run python scripts/check_keys.py
-   ```
-
-   Each provider with a key set reports OK/FAIL, latency, model count, and model IDs. The script exits with status 1 if any check fails.
-
-   OpenRouter's model list is public and accepts any key, so the script first calls OpenRouter's free `GET /api/v1/key` endpoint to confirm the key is valid. It then prints the tier, usage, and limit. It never prints the key or the key's `label` field, which contains part of the key.
-
-## Run the agent
-
-```sh
-uv run agent run "create hello.py that prints hello, then run it"
+```mermaid
+flowchart LR
+    E["agent enqueue"] -->|"INSERT event + NOTIFY<br/>(one transaction)"| DB[("PostgreSQL<br/>events · messages<br/>action_log · llm_calls")]
+    DB -->|"NOTIFY new_event<br/>(30 s fallback poll)"| W["Worker<br/>stateless · holds API keys"]
+    W -->|"claim, lease, commit turn"| DB
+    W -->|"docker exec"| S["Per-conversation Docker sandbox<br/>no keys · no network"]
+    W -->|"Messages API"| A["Anthropic API"]
 ```
 
-`uv run python -m agent.cli "<task>"` still works; a bare task means `run`.
+| Component | Code | Role in the talk |
+|---|---|---|
+| `agent enqueue` | `agent/cli.py`, `db.enqueue` | Trigger: an event that wakes the agent |
+| PostgreSQL | `agent/schema.sql`, `agent/db.py` | Durable state: event queue, conversation history, audit log, cost log |
+| Worker | `agent/worker.py`, `agent/loop.py` | Agent loop: runs one turn per event, then stops; holds the API keys |
+| Docker sandbox | `agent/sandbox.py` (`DockerSandbox`) | Computer: where model-chosen commands run, isolated and asleep between turns |
+| Anthropic API | `agent/llm.py` | The model |
 
-- With the default local sandbox, the agent works in `./workspace`. File tools can't leave that folder, but shell commands are not isolated, so the CLI asks `y/N` before each command. Pass `--no-approval` to skip the prompts, or `--sandbox docker` to run commands in a container (see below).
-- Tools: `bash`, `read_file`, `edit_file` (replace one exact occurrence of a string; fails if it is missing or appears more than once), and `write_file` (new files or full rewrites).
-- The system prompt starts with a short Environment block: OS, architecture, Python version, sed flavor, whether git/curl/node are installed, network on/off, and the working directory. The Docker sandbox fills it from a probe run when the container is created and stores the result in `data/sandbox_env/<conversation_id>.txt`, outside the workspace.
-- `--max-steps N` caps the number of model calls (default 20).
-- The model comes from `AGENT_MODEL` (default `claude-sonnet-5-5`).
-- Each run writes one JSON line per step to `runs/<run_id>.jsonl`.
+All three roles (state, loop, sandbox) run on one Mac mini today, but they are separated in the code. The database is reached only through `DATABASE_URL`, and the worker keeps no local state, so moving the database or adding workers is a config change. Moving the sandboxes to another Docker host also needs the workspace directory to be shared, because the file tools write the workspace on the worker's side.
 
-## Event-driven mode (PostgreSQL)
+## Key design decisions
 
-All state lives in PostgreSQL, so the worker can exit between events. One event is one agent turn on a conversation.
+**Lease plus fencing token.** A claim sets `lease_until` and increments `attempts`. Every later write (renewing the lease, recording the turn, releasing the event) checks `status = 'running' AND attempts = <my attempt>`. If a worker stalls past its lease and another worker re-claims the event, the stale worker's commit matches zero rows and is rolled back. After 3 attempts the event is marked `failed`.
 
-Set `DATABASE_URL` (default `postgresql:///always_on_agent`). The schema in `agent/schema.sql` is applied automatically by every command.
+**Claim with `FOR UPDATE SKIP LOCKED` plus a `NOT EXISTS` rule.** One `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED)` lets concurrent workers each take a different event without blocking each other. The `NOT EXISTS` clause skips an event while an earlier event in the same conversation is still pending or running. Conversations therefore run in parallel, but each conversation's events run in order. A `failed` event does not block later ones.
+
+**LISTEN/NOTIFY wake-up with a fallback poll.** `enqueue` sends `NOTIFY` in the same transaction as the insert, so the notification is delivered only on commit. The worker runs `LISTEN` before its first drain, so an event that arrives between startup and listening is not missed. A 30 s timeout on the wait acts as a fallback poll, and the log says which one woke the worker.
+
+**Messages in one transaction, actions as they happen.** A turn's messages are written in one transaction, together with marking the event `done`, so a failed or crashed attempt leaves no partial history and a retry starts clean. `action_log` is written as the turn runs: an `intent` row before each tool call and `done`/`failed` after. It is never deleted, so it is the audit trail of every attempt. Each model call gets its own `llm_calls` row, committed right away, so failed attempts still show their cost.
+
+**One container per conversation.** Each conversation gets a long-lived container, `aoa-<conversation_id>`, with its workspace bind-mounted at `/workspace`. The container runs with `--network none`, `--memory 1g`, `--cpus 1`, and `--pids-limit 256`. No environment variables are passed in, and commands run under `env -i` with only `PATH`, `LANG`, and `HOME`, so the API keys never reach it. `--init` makes `docker stop` fast, because `sleep infinity` as PID 1 would ignore SIGTERM. Between turns the container is stopped (or paused, per `SANDBOX_HIBERNATE`). Because the container is the safety boundary, its commands run without an approval prompt.
+
+**Timeouts enforced inside the container.** Killing the host-side `docker exec` client does not stop the process in the container. Each command therefore runs as `timeout -s KILL <n> sh -c <cmd>` inside the container, which kills the command's whole process group. A host-side timeout of n + 5 s is only a backstop.
+
+**Environment probe in a stable prompt prefix.** When a container is created, one probe command records the OS, architecture, Python version, sed flavor, and whether git, curl, and node are installed. The system prompt starts with this short Environment block (about 270 characters for the default image), plus network on/off and the working directory. The block is fixed per sandbox, so the prompt prefix stays identical across calls and turns. The model also knows to use GNU `sed -i` syntax here.
+
+**`edit_file` tool.** `edit_file(path, old, new)` replaces exactly one occurrence of a string, with the same path confinement as the other file tools. If the text is missing, or appears more than once, it fails with an error that says how many times it was found and asks for more context. The tool descriptions steer the model to `edit_file` for small changes and keep `write_file` for new files and full rewrites, so the model needs fewer fragile shell edits.
+
+## Measurements
+
+Conditions: Mac mini M4 Pro, OrbStack, Docker server 29.8.2, image `python:3.12-slim`, empty workspace, a single run of `scripts/bench_wake.py` (20 cycles per mode).
+
+| Sandbox wake | p50 (ms) | p95 (ms) |
+|---|---|---|
+| pause / unpause | 40 | 50 |
+| stop / start | 78 | 88 |
+| remove / create | 112 | 131 |
+
+One real turn (3 model calls, `claude-sonnet-5-5`) took 5.6 s in total:
+
+| Phase | Time | Share |
+|---|---|---|
+| Claim | 3 ms | |
+| Sandbox create | 165 ms | 3% |
+| Model calls | 5.2 s | 93% |
+| Tools | 73 ms | |
+
+For this workload, the model dominates latency, not sandbox wake-up. Wake-up speed matters when the environment is expensive to warm up (for example a headless browser), holds a lot of memory while idle, or must isolate untrusted multi-tenant work. That is where Firecracker memory snapshots pay off (see [BACKLOG.md](BACKLOG.md)).
+
+Token overhead: each model call resends the system prompt and tool definitions, about 1.2k tokens today. Input also grows with each step and across turns, because the whole conversation history is resent.
+
+## Bugs found and what they taught
+
+| Symptom | Cause | Fix | Rule |
+|---|---|---|---|
+| A timed-out `sleep 100 \| cat` left processes running | `subprocess` with `shell=True` killed only `/bin/sh`; the grandchildren survived | Start a new session and `killpg` the group; in Docker, enforce the timeout inside the container | On timeout, kill the process doing the work, not just the one you started |
+| Tool durations looked too long | The measured duration included the human approval wait | Record `exec_ms` (execution only) and `wall_ms` (including approval) separately | A metric's boundary must match its name; never mix human and machine time |
+| Token totals were wrong | The final `end_turn` call was never recorded, and per-tool rows double-counted steps with several tool calls | `llm_calls`: one row per model call | Count every model call exactly once |
+
+Verification habit: each fix's test was checked by reverting the fix and confirming that the test fails on the intended assertion.
+
+## How it was built
+
+The code was written by coding agents (Factory Droid) working in [Rex](https://www.superlogical.com/rex) terminal sessions on a Mac mini. [REVIEW.md](REVIEW.md) defines a cross-agent review for each stage: a second agent, without the author's context, walks a failure-mode checklist and tries to break the change. That review is still pending for Stages 2–4 (tracked in [BACKLOG.md](BACKLOG.md)).
+
+## Run it
+
+Prerequisites: [uv](https://docs.astral.sh/uv/), PostgreSQL 17, and Docker or OrbStack.
 
 ```sh
-uv run agent enqueue --conversation demo "create hello.py that prints hello"
-uv run agent worker --once            # process one event, then exit
-uv run agent worker --loop            # wait for events forever
-uv run agent show --conversation demo       # history, events, and action log
+uv sync
+createdb always_on_agent
+createdb always_on_agent_test
+docker pull python:3.12-slim
+cp .env.example .env        # then set ANTHROPIC_API_KEY
 ```
 
-- `enqueue` inserts the event and sends `NOTIFY new_event` in the same transaction. `worker --loop` listens on that channel, falls back to polling every 30s, and logs which one woke it.
-- Each claim takes a lease (`--lease`, default 600s), renewed before every model call and tool call. If a worker dies, another worker re-claims the event once the lease expires. After 3 attempts the event is marked `failed`.
-- Events on one conversation run one at a time, in order: an event waits while an earlier event on its conversation is `pending` or `running`. A `failed` event no longer blocks later events on its conversation, so they run without that turn in their history.
-- A turn's messages are written in one transaction when the turn succeeds, together with marking the event `done`. A failed or crashed attempt leaves no messages, so a retry starts from a clean history.
-- Every tool call gets an `action_log` row with `status='intent'` before it runs and `done`/`failed` after. Rows are never deleted; they are the audit trail, including for failed attempts. `exec_ms` is execution time only; `wall_ms` includes any approval wait.
-- Every model call, including the final `end_turn` call, gets one `llm_calls` row with its token counts and latency. The row is committed right after the call returns, so failed attempts still show their cost. Join it to `action_log` on `(event_id, step_no)`. `agent show` prints model calls per event with per-event and per-conversation token totals.
-- All current tools act only on the sandbox (`kind='env'`), so a retry simply runs them again. Once `external` tools exist, a retry must first reconcile `intent` rows without a matching `done` (did the side effect happen?) instead of replaying them.
-- `agent show` also prints, per event, the enqueue-to-claim latency (`claimed_at - created_at`; `claimed_at` is the latest claim, so it includes earlier attempts for a retried event) and how long the sandbox took to wake.
-
-## Docker sandbox
-
-`worker` uses `--sandbox docker` by default; `run` uses `--sandbox local` (pass `--sandbox docker` to use a container named after `--conversation`, default `run`). Each conversation gets its own long-lived container, which sleeps between turns.
-
-- Container `aoa-<conversation_id>`, image `SANDBOX_IMAGE` (default `python:3.12-slim`), running `sleep infinity` under `--init`. Conversation IDs with characters outside `[A-Za-z0-9_.-]` are rewritten and get a hash suffix.
-- The conversation's workspace `data/workspaces/<conversation_id>/` is bind-mounted at `/workspace`, the working directory. File tools read and write the host directory with the same path confinement as the local sandbox.
-- Limits: `--network none` (override with `SANDBOX_NETWORK`), `--memory 1g`, `--cpus 1`, `--pids-limit 256`. No host environment variables are passed in, and each command runs under `env -i` with only `PATH`, `LANG`, and `HOME`, so variables the image sets (such as `GPG_KEY`) are hidden too.
-- Commands run as `docker exec <name> timeout -s KILL <timeout_s> sh -c <cmd>`. Killing the host-side `docker exec` client does not stop the process inside the container, so the in-container `timeout` enforces the limit (it kills the command's whole process group). A host-side timeout of `timeout_s + 5` is the backstop.
-- The container is the safety boundary, so commands run without an approval prompt. The local sandbox keeps the prompt.
-- Before each turn the worker wakes the container (`created`, `started`, `unpaused`, or `already_running`) and records `sandbox_wake_ms` and `sandbox_wake_kind` on the event. After the turn, including a failed one, it hibernates the container according to `SANDBOX_HIBERNATE` or `--hibernate`: `stop` (default), `pause`, or `none`.
-- Containers run as root. On Linux, files the agent creates in the workspace are therefore owned by root on the host.
-
-Measure wake latency for each mode (20 cycles each; prints the Docker runtime first):
+The other settings in `.env.example` have working defaults: `DATABASE_URL`, `TEST_DATABASE_URL`, `AGENT_MODEL` (`claude-sonnet-5-5`), `SANDBOX_IMAGE`, `SANDBOX_NETWORK` (`none`), and `SANDBOX_HIBERNATE` (`stop`). The schema is applied automatically by every command.
 
 ```sh
-uv run python scripts/bench_wake.py
+uv run agent enqueue --conversation demo "create hello.py that prints hello, then run it"
+uv run agent worker --once              # process one event, then exit
+uv run agent worker --loop              # wait for events (LISTEN/NOTIFY)
+uv run agent show --conversation demo   # history, tool calls, model calls, tokens, latencies
+uv run agent run "..."                  # one-off task without the database (local sandbox, asks before each command)
+uv run python scripts/bench_wake.py     # sandbox wake latency per mode
 ```
-## Tests
+
+Tests:
 
 ```sh
 uv run pytest
 ```
 
-The tests use a scripted fake model, so they make no API calls. The database tests use `TEST_DATABASE_URL` (default `postgresql:///always_on_agent_test`) and truncate all tables before each test, so never point it at a database you care about. The Docker sandbox tests need a running Docker daemon and the `SANDBOX_IMAGE` image; without them they skip and say why.
+The tests use a scripted fake model and make no API calls. The database tests truncate all tables in `TEST_DATABASE_URL` before each test, so never point it at a database you care about. The Docker tests skip, with the reason, if Docker or the sandbox image is unavailable.
+
+## Limitations and next steps
+
+The full list is in [BACKLOG.md](BACKLOG.md). The top five:
+
+1. **Context compaction.** History grows without bound and is resent every turn.
+2. **Prompt caching.** The fixed prefix (about 1.2k tokens) is above the cache minimum, but `cache_control` is not set yet.
+3. **Async approval.** Replace the blocking stdin prompt with an `awaiting_approval` state, ahead of tools with external side effects.
+4. **Firecracker snapshots.** Start with the headless-browser experiment, which measures "wake to browser ready" for stop/start vs pause/unpause.
+5. **Comparison with Grok Bot and Muse.** Compare where the agent loop runs, sandbox technology, state storage, wake triggers, and sleep strategy.
