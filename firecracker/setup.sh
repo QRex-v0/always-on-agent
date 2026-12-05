@@ -44,4 +44,21 @@ limactl copy "$OUT/rootfs.tar" "$OUT/token" \
 limactl shell "$VM" -- sudo bash /tmp/aoa-fc-setup/setup-vm.sh "$DIGEST"
 limactl shell "$VM" -- rm -rf /tmp/aoa-fc-setup
 rm -f "$OUT/rootfs.tar"
+
+# Boot and snapshot the template VM now, so the first conversation doesn't pay for it.
+# Lima needs a moment to forward the daemon's port after a restart.
+python3 - "$OUT/token" <<'PY'
+import json, socket, sys, time
+token = open(sys.argv[1]).read().strip()
+for _ in range(60):
+    try:
+        with socket.create_connection(("127.0.0.1", 7781), timeout=120) as s:
+            s.sendall(json.dumps({"token": token, "op": "template"}).encode() + b"\n")
+            print("template:", json.loads(s.makefile().readline()))
+            break
+    except OSError:
+        time.sleep(0.5)
+else:
+    sys.exit("daemon not reachable on 127.0.0.1:7781")
+PY
 echo "Firecracker backend ready: uv run agent worker --once --sandbox firecracker"

@@ -11,6 +11,7 @@ Python standard library only; Ubuntu's python3 is enough.
 """
 
 import argparse
+import hashlib
 import hmac
 import http.client
 import json
@@ -75,11 +76,11 @@ def _allocated_bytes(path: Path) -> int:
 
 
 class VM:
-    def __init__(self, slug: str) -> None:
+    def __init__(self, slug: str, directory: Path | None = None) -> None:
         if not _SLUG.fullmatch(slug) or slug in (".", ".."):
             raise FcdError("ValueError", f"bad conversation slug: {slug!r}")
         self.slug = slug
-        self.dir = STATE / "vms" / slug
+        self.dir = directory or STATE / "vms" / slug
         self.api_sock = self.dir / "api.sock"
         self.vsock = self.dir / "vsock.sock"
         self.data = self.dir / "data.ext4"
@@ -133,10 +134,7 @@ class VM:
             self._boot(phases)
             kind = "booted"
         elif state is None:
-            t = time.perf_counter()
-            self._create_disk()
-            phases["disk_ms"] = _ms(t)
-            self._boot(phases)
+            self._create(phases)
             kind = "created"
         else:
             raise FcdError("RuntimeError", f"VM {self.slug} is in state {state}")
@@ -212,6 +210,30 @@ class VM:
 
     # ---- internals -----------------------------------------------------------
 
+    def _create(self, phases: dict) -> None:
+        """New VM: clone the booted template snapshot if there is one, else cold-boot."""
+        template = Template.current()
+        if template.ready():
+            t = time.perf_counter()
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.data.with_name(self.data.name + ".tmp")
+            subprocess.run(["cp", "--sparse=always", str(template.vm.data), str(tmp)], check=True)
+            os.replace(tmp, self.data)
+            self.rootfs_file.write_text(template.rootfs)
+            phases["disk_ms"] = _ms(t)
+            phases["template"] = template.key
+            try:
+                self._load_snapshot(template.vm.snap_state, template.vm.snap_mem, phases, consume=False)
+                return
+            except FcdError as exc:
+                log.error("%s: template restore failed, cold-booting instead: %s", self.slug, exc)
+                self._kill()
+                self.data.unlink(missing_ok=True)
+        t = time.perf_counter()
+        self._create_disk()
+        phases["disk_ms"] = _ms(t)
+        self._boot(phases)
+
     def _create_disk(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = self.data.with_suffix(".tmp")
@@ -225,12 +247,15 @@ class VM:
         rootfs = self.rootfs_file.read_text().strip() if self.rootfs_file.exists() else str(ROOTFS.resolve())
         return {
             "boot-source": {"kernel_image_path": str(KERNEL), "boot_args": BOOT_ARGS},
+            # The VM's own files are relative to its directory (Firecracker's cwd). Snapshots
+            # record these paths, so a template snapshot restored in another VM's directory
+            # opens that VM's disk and vsock socket.
             "drives": [
                 {"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": True, "is_read_only": True},
-                {"drive_id": "data", "path_on_host": str(self.data), "is_root_device": False, "is_read_only": False},
+                {"drive_id": "data", "path_on_host": self.data.name, "is_root_device": False, "is_read_only": False},
             ],
             "machine-config": {"vcpu_count": VCPUS, "mem_size_mib": MEM_MIB},
-            "vsock": {"guest_cid": GUEST_CID, "uds_path": str(self.vsock)},
+            "vsock": {"guest_cid": GUEST_CID, "uds_path": self.vsock.name},
             # No "network-interfaces": the guest has only loopback.
         }
 
@@ -262,41 +287,46 @@ class VM:
         phases["boot_to_ready_ms"] = _ms(t)
 
     def _restore(self, phases: dict) -> str:
-        t = time.perf_counter()
-        self._spawn(None)
-        self._wait_api(5)
-        phases["spawn_ms"] = _ms(t)
-        t = time.perf_counter()
         try:
-            self._api(
-                "PUT",
-                "/snapshot/load",
-                {
-                    "snapshot_path": str(self.snap_state),
-                    "mem_backend": {"backend_type": "File", "backend_path": str(self.snap_mem)},
-                    "resume_vm": True,
-                },
-                timeout=60,
-            )
+            self._load_snapshot(self.snap_state, self.snap_mem, phases, consume=True)
         except FcdError as exc:
             # A snapshot that won't load is moved aside; the disk alone still boots.
             log.error("%s: snapshot load failed, cold-booting instead: %s", self.slug, exc)
             self._kill()
             for path in (self.snap_state, self.snap_mem):
-                os.replace(path, path.with_suffix(path.suffix + ".failed"))
+                if path.exists():
+                    os.replace(path, path.with_suffix(path.suffix + ".failed"))
             self._boot(phases)
             return "booted"
+        return "restored"
+
+    def _load_snapshot(self, state_file: Path, mem_file: Path, phases: dict, *, consume: bool) -> None:
+        t = time.perf_counter()
+        self._spawn(None)
+        self._wait_api(5)
+        phases["spawn_ms"] = _ms(t)
+        t = time.perf_counter()
+        self._api(
+            "PUT",
+            "/snapshot/load",
+            {
+                "snapshot_path": str(state_file),
+                "mem_backend": {"backend_type": "File", "backend_path": str(mem_file)},
+                "resume_vm": True,
+            },
+            timeout=60,
+        )
         phases["load_ms"] = _ms(t)
-        # The memory file stays mapped by Firecracker, so unlinking is safe. Deleting the
-        # snapshot now means a later crash cold-boots from the disk instead of restoring
-        # memory that no longer matches it.
-        self.snap_state.unlink()
-        self.snap_mem.unlink()
+        if consume:
+            # The memory file stays mapped by Firecracker, so unlinking is safe. Deleting the
+            # snapshot now means a later crash cold-boots from the disk instead of restoring
+            # memory that no longer matches it.
+            state_file.unlink()
+            mem_file.unlink()
         t = time.perf_counter()
         self._wait_ready(10)
         phases["ready_ms"] = _ms(t)
         phases["clock_skew_ms"] = self._sync_clock()
-        return "restored"
 
     def _sync_clock(self) -> int:
         return self.guest({"op": "set_time", "epoch_ns": time.time_ns()}, timeout=5)["skew_ms"]
@@ -382,6 +412,61 @@ class VM:
         return resp
 
 
+class Template:
+    """A booted, idle VM with an empty data disk, snapshotted once per rootfs/kernel/config.
+
+    A new conversation copies the template's disk (sparse, ~70 MB) and restores its
+    memory snapshot, instead of booting a kernel and starting Python. The template's
+    memory file is mapped privately, so clones share its unchanged pages and never
+    modify it.
+    """
+
+    _lock = threading.Lock()
+
+    def __init__(self) -> None:
+        self.rootfs = str(ROOTFS.resolve())
+        probe = VM("template", STATE / "templates" / "probe")
+        identity = {
+            "firecracker": FIRECRACKER.resolve().name,
+            "kernel": KERNEL.resolve().name,
+            "config": probe._config(),  # VM-relative paths, so this is the same for every VM
+            "disk": DATA_DISK_BYTES,
+            "port": GUEST_PORT,
+        }
+        self.key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:12]
+        self.dir = STATE / "templates" / self.key
+        self.vm = VM("template", self.dir)
+
+    @classmethod
+    def current(cls) -> "Template":
+        template = cls()
+        with cls._lock:
+            if not template.ready():
+                try:
+                    template.build()
+                except Exception:  # noqa: BLE001 - creating VMs still works without a template (cold boot)
+                    log.exception("template build failed; new VMs will cold-boot")
+        return template
+
+    def ready(self) -> bool:
+        return (self.dir / "ready").exists()
+
+    def build(self) -> None:
+        start = time.perf_counter()
+        building = VM("template", self.dir.with_name(self.key + ".building"))
+        shutil.rmtree(building.dir, ignore_errors=True)
+        building._create_disk()
+        building._boot({})
+        building.hibernate("snapshot")
+        (building.dir / "ready").write_text(json.dumps({"built_ms": _ms(start)}))
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.replace(building.dir, self.dir)
+        for old in self.dir.parent.iterdir():  # templates for older rootfs/kernel/config
+            if old != self.dir:
+                shutil.rmtree(old, ignore_errors=True)
+        log.info("built template %s in %s ms", self.key, _ms(start))
+
+
 class Daemon:
     def __init__(self, token: str) -> None:
         self.token = token
@@ -403,6 +488,9 @@ class Daemon:
         if op == "info":
             version = subprocess.run([str(FIRECRACKER), "--version"], capture_output=True, text=True).stdout.split("\n")[0]
             return {"firecracker": version, "kernel": KERNEL.resolve().name, "rootfs": ROOTFS.resolve().name}
+        if op == "template":
+            template = Template.current()
+            return {"key": template.key, "ready": template.ready()}
         if op == "list":
             vms = STATE / "vms"
             return {"vms": sorted(p.name for p in vms.iterdir()) if vms.exists() else []}

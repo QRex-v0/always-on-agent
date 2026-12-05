@@ -3,6 +3,7 @@
 Each test boots its own microVM(s) and removes them afterwards.
 """
 
+import os
 import time
 import uuid
 
@@ -61,6 +62,10 @@ def test_conversations_are_isolated(make_vm):
     assert "a.txt" not in seen_from_b.stdout
     with pytest.raises(FileNotFoundError):
         b.read_file("a.txt")
+    # Both were cloned from the same template snapshot; their kernel RNGs must still differ.
+    random_a = a.exec("cat /proc/sys/kernel/random/uuid; head -c 16 /dev/urandom | od -An -tx1").stdout
+    random_b = b.exec("cat /proc/sys/kernel/random/uuid; head -c 16 /dev/urandom | od -An -tx1").stdout
+    assert random_a != random_b
 
 
 def test_no_secrets_in_guest(make_vm, monkeypatch):
@@ -102,17 +107,16 @@ def test_resource_limits(make_vm):
     sandbox = make_vm("limits")
     sandbox.ensure_running()
 
-    machine = sandbox.machine_config()["machine-config"]
-    assert machine["vcpu_count"] == 1
-    assert machine["mem_size_mib"] == 1024
-    assert sandbox.exec("nproc").stdout.strip() == "1"
-    mem_kib = int(sandbox.exec("awk '/MemTotal/ {print $2}' /proc/meminfo").stdout)
-    assert 900 * 1024 < mem_kib <= 1024 * 1024
-
     # 1.5 GiB, touched page by page: more than the VM has. The command dies, the guest agent survives.
     hog = sandbox.exec("python3 -c \"b = bytearray(1536 * 1024**2); b[::4096] = b'x' * len(b[::4096])\"", timeout_s=60)
     assert hog.exit_code != 0
     assert sandbox.exec("echo alive").stdout == "alive\n"
+    assert sandbox.exec("nproc").stdout.strip() == "1"
+    mem_kib = int(sandbox.exec("awk '/MemTotal/ {print $2}' /proc/meminfo").stdout)
+    assert 900 * 1024 < mem_kib <= 1024 * 1024
+    machine = sandbox.machine_config()["machine-config"]
+    assert machine["vcpu_count"] == 1
+    assert machine["mem_size_mib"] == 1024
 
     # pids.max = 256 for all commands together. Start 300 sleeps, then wait for the
     # timeout, which kills them all and frees the pids again.
@@ -154,6 +158,11 @@ def test_timeout_kills_whole_process_tree(make_vm):
     survivors = [cmd for cmd in _guest_cmdlines(sandbox) if cmd.startswith("sleep 30")]
     assert survivors == []
     assert sandbox.exec("echo alive").stdout == "alive\n"
+
+    # Both sides of a pipe (the Stage 1 bug: only /bin/sh was killed).
+    result = sandbox.exec("sleep 31 | cat", timeout_s=1)
+    assert result.exit_code == -1
+    assert [cmd for cmd in _guest_cmdlines(sandbox) if cmd.startswith(("sleep 31", "cat"))] == []
 
 
 def test_snapshot_keeps_processes_and_memory(make_vm):
@@ -309,6 +318,44 @@ def test_worker_wakes_and_snapshots_conversation_vm(tmp_path):
             assert sandboxes[1].status() == "snapshotted"  # SANDBOX_HIBERNATE default "stop" = snapshot
         finally:
             sandboxes[0].remove()
+
+
+def test_client_sends_no_environment(tmp_path, monkeypatch):
+    """The worker's environment (API keys) never goes over the wire: requests carry only the command or file."""
+    import json
+    import socketserver
+    import threading
+
+    for name in list(os.environ):
+        if any(word in name.upper() for word in ("KEY", "TOKEN", "SECRET")):
+            monkeypatch.delenv(name)  # so a failure here can't involve real keys
+    marker = f"should-not-leak-{uuid.uuid4().hex}"
+    monkeypatch.setenv("FAKE_PROVIDER_API_KEY", marker)
+    requests: list[bytes] = []
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            line = self.rfile.readline()
+            requests.append(line)
+            op = json.loads(line)["op"]
+            reply = {"exec": {"exit_code": 0, "stdout": "", "stderr": "", "duration_ms": 1, "timed_out": False},
+                     "read": {"content": "x"}}.get(op, {})
+            self.wfile.write(json.dumps({"ok": True, **reply}).encode() + b"\n")
+
+    with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        token = tmp_path / "token"
+        token.write_text("t")
+        sandbox = FirecrackerSandbox("c", address=f"127.0.0.1:{server.server_address[1]}", token_file=token)
+        sandbox.exec("env")
+        sandbox.write_file("f", "x")
+        sandbox.edit_file("f", "x", "y")
+        server.shutdown()
+
+    leaked = any(marker.encode() in raw for raw in requests)
+    fields = sorted({key for raw in requests for key in json.loads(raw)})
+    assert not leaked
+    assert fields == ["cmd", "content", "conversation", "op", "path", "timeout_s", "token"]
 
 
 def test_daemon_rejects_bad_token(tmp_path):

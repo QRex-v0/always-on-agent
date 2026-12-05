@@ -43,3 +43,13 @@ Results and failures:
 - Hibernate modes: `snapshot`, `pause`, `none`; `stop` (the shared `SANDBOX_HIBERNATE` default) means snapshot. Wake kinds: `created`, `restored`, `unpaused`, `booted` (disk only, after a crash), `already_running`.
 - CLI: `--sandbox firecracker` for `run` and `worker`.
 - `tests/test_firecracker_sandbox.py`: 11 tests, skip if the daemon is unreachable. First run: the pids test hung because `sleep 20 &` kept the stdout pipe open and dash aborts on a failed fork; rewrote it with Python `Popen` and an intentional timeout. 81 tests pass in total.
+## Phase 4: template clones for fast create (00:10–00:30, ~20 min)
+
+- Cold boot was ~2.7 s: kernel reaches init at ~0.6 s (guest clock), the data disk is mounted at ~0.83 s, and the rest is Python starting cold (reading the stdlib through virtio-blk under nested virtualization).
+- Decision: **template snapshot.** On daemon setup, one VM with an empty data disk is booted and snapshotted (`/var/lib/aoa-fc/templates/<key>`). A new conversation copies the template's sparse disk (`cp --sparse=always`, ~2 MB allocated, 1–3 ms) and restores the template's memory with `resume_vm`. The template's memory file is mapped privately, so clones never modify it.
+- Needed: VM-relative paths in the Firecracker config (`data.ext4`, `vsock.sock`, cwd = VM dir). Snapshots record these paths, so the template's snapshot opens the clone's own disk and socket. Verified: two clones write different files and see only their own.
+- Checked clones don't share RNG output: `/proc/sys/kernel/random/uuid` and `/dev/urandom` differ between two clones of the same template (now part of `test_conversations_are_isolated`).
+- Result: create 270–310 ms instead of ~2.7 s. If the template is missing or fails to load, create falls back to cold boot.
+- Bug: the rootfs hash was taken over the exported tar, whose bytes change on every `docker export`, so each `setup.sh` run built a new 1 GiB rootfs and template. Now keyed by image digest + guest files; old images are deleted unless a VM was created with them. Template key now covers the whole VM config (so a config change gets a new template).
+- Monitor watch items picked up: added the `sleep 31 | cat` pipe case to the timeout test (Stage 1 bug), and a client-side test that requests carry only `cmd`/`path`/`content` (no environment).
+- Mistake: the first milestone commit (`45f651d`) used `git add -A docs` and picked up the monitor agent's `docs/droid-observations.md` and `docs/firecracker-review.md`. They are now tracked. Left them as they are (no history rewrite); from now on I stage files by explicit path only.

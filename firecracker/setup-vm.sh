@@ -33,7 +33,8 @@ ln -sfn "$kernel" "$OPT/vmlinux"
 # Rootfs: the exported image plus the guest agent. Images are named by content hash and
 # never overwritten, because a snapshotted VM must restore onto the exact rootfs it was
 # created with (each VM records its rootfs path).
-hash=$(cat "$SRC/rootfs.tar" "$SRC/aoa-init" "$SRC/aoa_guest.py" | sha256sum | cut -c1-12)
+# The image digest, not the tar bytes: `docker export` output differs on every run.
+hash=$( (echo "$IMAGE_DIGEST"; cat "$SRC/aoa-init" "$SRC/aoa_guest.py") | sha256sum | cut -c1-12)
 rootfs="$OPT/rootfs/rootfs-$hash.ext4"
 if [ ! -s "$rootfs" ]; then
     build=$(mktemp -d /var/tmp/aoa-rootfs.XXXX)
@@ -49,6 +50,11 @@ if [ ! -s "$rootfs" ]; then
     rm -rf "$build"
 fi
 ln -sfn "rootfs/rootfs-$hash.ext4" "$OPT/rootfs.ext4"
+# Old rootfs images are kept while any VM was created with them (its snapshot needs them).
+for image in "$OPT"/rootfs/rootfs-*.ext4; do
+    [ "$image" = "$rootfs" ] && continue
+    grep -qsxF "$image" "$STATE"/vms/*/rootfs || rm -f "$image"
+done
 
 install -m 600 -o "$RUN_AS" "$SRC/token" /etc/aoa-fc/token
 install -m 644 "$SRC/fcd.py" "$OPT/fcd.py"
