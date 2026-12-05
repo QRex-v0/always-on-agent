@@ -61,6 +61,9 @@ Read the worker, database layer, sandbox, tests, and the mockup in `docs/design/
 - `uv run agent dev` supervises a loopback-only fake-user web server and a Docker worker, with networking off and an isolated PostgreSQL database.
 - Generated login and boot jobs for both services, with `KeepAlive` and `RunAtLoad`. The generator writes files only, not macOS settings. A fresh-database startup smoke test served the fake user and started the idle worker, then stopped both with SIGTERM. `plutil` validated all four definitions. Actual launchd integration and reboot still need authorization and a boot-ready Docker runtime.
 
+### M6: Deployment guide (about 3 minutes)
+- Added `docs/deploy.md` with local setup, login and boot service installation, and the order for setting up Cloudflare Access before publishing the tunnel route. Checked dashboard steps against Cloudflare's current documentation. No Cloudflare account, DNS, credentials, or macOS settings were changed.
+
 ## Blockers
 
 - The Droid session paused on upstream Anthropic linked billing, not the web app budget. Continued without a paid model request by using a deterministic model double and the real Docker sandbox.

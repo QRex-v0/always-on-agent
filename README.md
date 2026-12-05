@@ -6,6 +6,10 @@ An always-on coding agent built from the pattern in Lee Robinson's Stanford CS14
 
 ## Architecture
 
+For the invited-user browser app, run `uv run agent dev` after local setup. See
+[deployment and local setup](docs/deploy.md) for PostgreSQL, Docker, launchd,
+and Cloudflare Access instructions.
+
 ```mermaid
 flowchart LR
     E["agent enqueue"] -->|"INSERT event + NOTIFY<br/>(one transaction)"| DB[("PostgreSQL<br/>events · messages<br/>action_log · llm_calls")]
