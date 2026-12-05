@@ -1,0 +1,318 @@
+"""FirecrackerSandbox tests. They need the Firecracker daemon (firecracker/setup.sh); otherwise they skip.
+
+Each test boots its own microVM(s) and removes them afterwards.
+"""
+
+import time
+import uuid
+
+import pytest
+from anthropic.types import TextBlock
+
+from agent import config, db
+from agent.firecracker import FirecrackerError, FirecrackerSandbox
+from agent.sandbox import EditError, PathOutsideSandboxError
+from agent.worker import process_one
+from test_loop import FakeLLM, bash_call, make_response
+
+
+def _skip_reason() -> str | None:
+    probe = FirecrackerSandbox("skip-probe")
+    try:
+        probe._call("info", timeout=5)
+    except FirecrackerError as exc:
+        return f"Firecracker daemon unavailable: {exc}"
+    return None
+
+
+_SKIP_REASON = _skip_reason()
+pytestmark = pytest.mark.skipif(_SKIP_REASON is not None, reason=_SKIP_REASON or "")
+
+
+@pytest.fixture
+def make_vm(tmp_path):
+    created: list[FirecrackerSandbox] = []
+
+    def make(label: str) -> FirecrackerSandbox:
+        sandbox = FirecrackerSandbox(f"test-{uuid.uuid4().hex[:8]}-{label}", probe_dir=tmp_path / "probe")
+        created.append(sandbox)
+        return sandbox
+
+    yield make
+    for sandbox in created:
+        sandbox.remove()
+
+
+def _guest_cmdlines(sandbox: FirecrackerSandbox) -> list[str]:
+    script = 'for p in /proc/[0-9]*; do tr "\\0" " " < "$p/cmdline" 2>/dev/null; echo; done'
+    out = sandbox.exec(script)
+    return [line.strip() for line in out.stdout.splitlines() if line.strip()]
+
+
+def test_conversations_are_isolated(make_vm):
+    a, b = make_vm("a"), make_vm("b")
+    a.ensure_running()
+    b.ensure_running()
+
+    assert a.exec("echo from-a > a.txt").exit_code == 0
+    assert a.read_file("a.txt") == "from-a\n"
+    seen_from_b = b.exec("ls -A /workspace; cat a.txt")
+    assert seen_from_b.exit_code != 0
+    assert "a.txt" not in seen_from_b.stdout
+    with pytest.raises(FileNotFoundError):
+        b.read_file("a.txt")
+
+
+def test_no_secrets_in_guest(make_vm, monkeypatch):
+    marker = f"should-not-leak-{uuid.uuid4().hex}"
+    monkeypatch.setenv("FAKE_PROVIDER_API_KEY", marker)
+    monkeypatch.setenv("FAKE_TOKEN", marker)
+    sandbox = make_vm("env")
+    sandbox.ensure_running()
+
+    result = sandbox.exec("env")
+    assert result.exit_code == 0
+    names = sorted(line.split("=", 1)[0] for line in result.stdout.splitlines() if "=" in line)
+    assert names == ["HOME", "LANG", "PATH", "PWD"]  # the fixed command environment, nothing else
+    # Every process in the guest (PID 1 included), and the kernel command line.
+    everything = sandbox.exec('cat /proc/cmdline; for p in /proc/[0-9]*; do tr "\\0" "\\n" < "$p/environ"; done')
+    assert everything.exit_code == 0
+    # Plain booleans so a failure can't print the dump.
+    assert marker not in everything.stdout
+    assert not any(word in everything.stdout.upper() for word in ("API_KEY", "TOKEN=", "SECRET"))
+    # Neither the repo's .env nor the daemon token is in the guest: nothing from the Mac is mounted.
+    token = sandbox._token()
+    probe = sandbox.exec(f"test ! -e /workspace/.env && ! grep -rqs {token} /workspace /etc /opt /root /tmp && echo clean")
+    assert probe.stdout.strip() == "clean"
+
+
+def test_no_network_device(make_vm):
+    sandbox = make_vm("net")
+    sandbox.ensure_running()
+
+    assert not sandbox.machine_config().get("network-interfaces")
+    assert sandbox.exec("ls /sys/class/net").stdout.split() == ["lo"]
+    probe = sandbox.exec("python3 -c \"import socket; socket.create_connection(('1.1.1.1', 53), 2)\"")
+    assert probe.exit_code != 0
+    assert "Network is unreachable" in probe.stderr
+    assert sandbox.exec("python3 -c \"import socket; s=socket.socket(); s.bind(('127.0.0.1', 0))\"").exit_code == 0
+
+
+def test_resource_limits(make_vm):
+    sandbox = make_vm("limits")
+    sandbox.ensure_running()
+
+    machine = sandbox.machine_config()["machine-config"]
+    assert machine["vcpu_count"] == 1
+    assert machine["mem_size_mib"] == 1024
+    assert sandbox.exec("nproc").stdout.strip() == "1"
+    mem_kib = int(sandbox.exec("awk '/MemTotal/ {print $2}' /proc/meminfo").stdout)
+    assert 900 * 1024 < mem_kib <= 1024 * 1024
+
+    # 1.5 GiB, touched page by page: more than the VM has. The command dies, the guest agent survives.
+    hog = sandbox.exec("python3 -c \"b = bytearray(1536 * 1024**2); b[::4096] = b'x' * len(b[::4096])\"", timeout_s=60)
+    assert hog.exit_code != 0
+    assert sandbox.exec("echo alive").stdout == "alive\n"
+
+    # pids.max = 256 for all commands together. Start 300 sleeps, then wait for the
+    # timeout, which kills them all and frees the pids again.
+    forks = sandbox.exec(
+        "python3 -c \"\n"
+        "import subprocess, time\n"
+        "ok = failed = 0\n"
+        "for _ in range(300):\n"
+        "    try:\n"
+        "        subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); ok += 1\n"
+        "    except BlockingIOError:\n"
+        "        failed += 1\n"
+        "print(ok, failed, open('/sys/fs/cgroup/cmds/pids.max').read().strip(), flush=True)\n"
+        "time.sleep(60)\n"
+        "\"",
+        timeout_s=15,
+    )
+    assert forks.exit_code == -1  # ended by the timeout, as planned
+    started, failed, limit = forks.stdout.split()
+    assert limit == "256"
+    assert int(started) < 256 and int(failed) > 0
+    assert int(started) + int(failed) == 300
+    assert sandbox.exec("echo alive").stdout == "alive\n"
+
+
+def test_timeout_kills_whole_process_tree(make_vm):
+    sandbox = make_vm("timeout")
+    sandbox.ensure_running()
+
+    started = time.monotonic()
+    # `setsid` puts one sleep in a new session and process group, out of reach of a
+    # process-group kill (what `timeout -s KILL` in DockerSandbox does).
+    result = sandbox.exec("setsid sleep 30 & nohup sleep 30 >/dev/null 2>&1 & sleep 30; wait", timeout_s=1)
+    elapsed = time.monotonic() - started
+
+    assert result.exit_code == -1
+    assert "timed out after 1s" in result.stderr
+    assert elapsed < 5
+    survivors = [cmd for cmd in _guest_cmdlines(sandbox) if cmd.startswith("sleep 30")]
+    assert survivors == []
+    assert sandbox.exec("echo alive").stdout == "alive\n"
+
+
+def test_snapshot_keeps_processes_and_memory(make_vm):
+    sandbox = make_vm("snap")
+    assert sandbox.ensure_running().kind == "created"
+    boot_id = sandbox.exec("cat /proc/sys/kernel/random/boot_id").stdout
+    # A background process holding state only in memory (it never writes it to disk).
+    sandbox.exec(
+        "python3 -c \"import os, time; open('/tmp/bg.pid', 'w').write(str(os.getpid())); time.sleep(10**6)\" "
+        ">/dev/null 2>&1 &"
+    )
+    time.sleep(0.5)
+    pid = sandbox.exec("cat /tmp/bg.pid").stdout.strip()
+    assert pid
+
+    sandbox.hibernate("snapshot")
+    assert sandbox.status() == "snapshotted"
+    stats = sandbox.stats()
+    assert stats["pid"] is None and stats["rss_bytes"] is None  # no process, no RAM in use
+    assert stats["snapshot_mem_bytes"] == 1024**3
+    assert stats["snapshot_mem_allocated_bytes"] < 512 * 1024**2  # zero pages are holes
+
+    time.sleep(2)
+    wake = sandbox.ensure_running()
+    assert wake.kind == "restored"
+    assert sandbox.exec("cat /proc/sys/kernel/random/boot_id").stdout == boot_id  # not rebooted
+    assert sandbox.exec(f"test -d /proc/{pid} && echo alive").stdout == "alive\n"
+    # The guest clock is reset on wake, so it doesn't lag by the time spent hibernated.
+    guest_now = float(sandbox.exec("date +%s.%N").stdout)
+    assert abs(guest_now - time.time()) < 1.0
+    assert sandbox.stats()["snapshot_mem_bytes"] == 0  # the snapshot is consumed by the restore
+
+
+def test_lifecycle_wake_kinds(make_vm):
+    sandbox = make_vm("life")
+    assert sandbox.status() is None
+    assert sandbox.ensure_running().kind == "created"
+    assert sandbox.ensure_running().kind == "already_running"
+
+    sandbox.hibernate("pause")
+    assert sandbox.status() == "paused"
+    assert sandbox.ensure_running().kind == "unpaused"
+
+    sandbox.hibernate("none")
+    assert sandbox.ensure_running().kind == "already_running"
+
+    sandbox.write_file("keep.txt", "kept")
+    sandbox.hibernate("stop")  # the shared default; for Firecracker it means a snapshot
+    assert sandbox.status() == "snapshotted"
+    assert sandbox.ensure_running().kind == "restored"
+    assert sandbox.read_file("keep.txt") == "kept"
+
+    sandbox.hibernate("snapshot")
+    sandbox.hibernate("snapshot")  # already asleep: a no-op
+    assert sandbox.ensure_running().kind == "restored"
+
+    with pytest.raises(ValueError):
+        sandbox.hibernate("freeze")
+    sandbox.remove()
+    assert sandbox.status() is None
+
+
+def test_file_tools(make_vm):
+    sandbox = make_vm("files")
+    sandbox.ensure_running()
+
+    sandbox.write_file("dir/f.txt", "hello world\n")
+    assert sandbox.exec("cat dir/f.txt").stdout == "hello world\n"
+    assert sandbox.edit_file("dir/f.txt", "world", "there") == "edited dir/f.txt: replaced 1 occurrence"
+    assert sandbox.read_file("dir/f.txt") == "hello there\n"
+    with pytest.raises(EditError, match="not found"):
+        sandbox.edit_file("dir/f.txt", "nope", "x")
+    sandbox.write_file("twice.txt", "a a")
+    with pytest.raises(EditError, match="2 times"):
+        sandbox.edit_file("twice.txt", "a", "b")
+    with pytest.raises(FileNotFoundError):
+        sandbox.read_file("missing.txt")
+    with pytest.raises(IsADirectoryError):
+        sandbox.read_file("dir")
+
+    with pytest.raises(PathOutsideSandboxError):
+        sandbox.read_file("../etc/passwd")
+    with pytest.raises(PathOutsideSandboxError):
+        sandbox.write_file("../../x.txt", "x")
+    assert sandbox.exec("ln -s /etc/passwd pw").exit_code == 0
+    with pytest.raises(PathOutsideSandboxError):
+        sandbox.read_file("pw")
+    # Unicode survives the JSON round trip in both directions.
+    sandbox.write_file("u.txt", "héllo ✓\n")
+    assert sandbox.exec("cat u.txt").stdout == "héllo ✓\n"
+
+
+def test_gnu_sed_in_place_and_probe(make_vm):
+    sandbox = make_vm("sed")
+    assert sandbox.ensure_running().kind == "created"
+    sandbox.write_file("f", "a\n")
+    result = sandbox.exec("sed -i 's/a/b/' f")
+    assert result.exit_code == 0, result.stderr
+    assert sandbox.read_file("f") == "b\n"
+
+    block = sandbox.environment()
+    assert "- OS: Debian GNU/Linux" in block
+    assert "- sed: GNU" in block
+    assert "- Python: 3.12" in block
+    assert "- Network: off" in block
+    assert "- Working directory: /workspace" in block
+    assert sandbox._probe_file.exists()
+    again = FirecrackerSandbox(sandbox.conversation_id, probe_dir=sandbox._probe_file.parent)
+    assert again.environment() == block
+
+
+def test_worker_wakes_and_snapshots_conversation_vm(tmp_path):
+    with db.connect(config.TEST_DATABASE_URL) as conn:
+        db.apply_schema(conn)
+        conn.execute("TRUNCATE llm_calls, action_log, messages, events RESTART IDENTITY CASCADE")
+        conversation_id = f"test-{uuid.uuid4().hex[:8]}-worker"
+        sandboxes: list[FirecrackerSandbox] = []
+
+        def factory(cid: str) -> FirecrackerSandbox:
+            sandboxes.append(FirecrackerSandbox(cid, probe_dir=tmp_path / "probe"))
+            return sandboxes[-1]
+
+        try:
+            first = db.enqueue(conn, conversation_id, "write a file")
+            llm = FakeLLM(
+                [
+                    make_response(bash_call("toolu_1", "echo hi > out.txt && hostname"), stop_reason="tool_use"),
+                    make_response(TextBlock(type="text", text="done"), stop_reason="end_turn"),
+                ]
+            )
+            process_one(conn, factory, llm, runs_dir=tmp_path, hibernate_mode="stop")
+            row = conn.execute("SELECT * FROM events WHERE id = %s", (first,)).fetchone()
+            assert row["status"] == "done"
+            assert row["sandbox_wake_kind"] == "created"
+            assert sandboxes[0].status() == "snapshotted"
+            action = conn.execute("SELECT status, result FROM action_log").fetchone()
+            assert action["status"] == "done" and "sandbox" in action["result"]
+            assert llm.systems[0].startswith("Environment:\n- OS: Debian GNU/Linux")
+
+            second = db.enqueue(conn, conversation_id, "again")
+            llm2 = FakeLLM(
+                [
+                    make_response(bash_call("toolu_2", "cat out.txt"), stop_reason="tool_use"),
+                    make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn"),
+                ]
+            )
+            process_one(conn, factory, llm2, runs_dir=tmp_path, hibernate_mode=None)
+            row = conn.execute("SELECT * FROM events WHERE id = %s", (second,)).fetchone()
+            assert row["status"] == "done"
+            assert row["sandbox_wake_kind"] == "restored"
+            results = conn.execute("SELECT result FROM action_log WHERE event_id = %s", (second,)).fetchall()
+            assert "hi" in results[0]["result"]
+            assert sandboxes[1].status() == "snapshotted"  # SANDBOX_HIBERNATE default "stop" = snapshot
+        finally:
+            sandboxes[0].remove()
+
+
+def test_daemon_rejects_bad_token(tmp_path):
+    bad = tmp_path / "token"
+    bad.write_text("not-the-token")
+    with pytest.raises(PermissionError):
+        FirecrackerSandbox("whoever", token_file=bad).status()

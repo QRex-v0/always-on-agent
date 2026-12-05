@@ -1,0 +1,45 @@
+# Firecracker sandbox: working log
+
+Running log for the Firecracker backend work. Newest entries at the bottom of each phase.
+Times are wall-clock (PST) on the Mac mini.
+
+## Phase 0: environment probe (23:00–23:05, ~5 min)
+
+- Host: Mac mini M4 Pro, macOS 27.2.1, 12 CPUs, 24 GB. Homebrew 7.0.19.
+- Lima was not installed. Installed with `brew install lima` (2.3.0, no sudo).
+- Lima's default template documents `nestedVirtualization: true`, supported with `vmType: vz` on M3 or later, macOS 15 or later. M4 Pro qualifies.
+- Decision: no mounts from the Mac into the Lima VM. The repo contains `.env`, and a mount would put the API keys one layer closer to the sandbox. Files the VM needs are copied in.
+- Decision: `networkOpts.hostLoopback: false`, so the Lima VM cannot reach the Mac's PostgreSQL or other loopback services.
+## Phase 1: Lima VM and Firecracker install (23:05–23:15, ~10 min)
+
+- `firecracker/lima.yaml`: Ubuntu 24.04, vz, `nestedVirtualization: true`, 4 vCPU, 8 GiB, 40 GiB, no mounts. `limactl start` took 2 min 48 s (image download included).
+- `/dev/kvm` present in the VM (`crw-rw---- root kvm`). Lima VM kernel 6.8.0-147.
+- Firecracker v1.18.0 (latest release). Guest kernel: Firecracker CI `vmlinux-6.1.188` from the newest dated CI prefix (`20261202-5d68cf7f7993-0`). The versioned `firecracker-ci/v1.18/` prefix is empty; the getting-started guide uses dated prefixes. Kernel config has VSOCK, OVERLAY_FS, CGROUP_PIDS, MEMCG, VMGENID.
+- Failed attempt: passing scripts through `limactl shell -- bash -c "$(cat)"` mangled quoting. Switched to copying script files into the VM with `limactl copy`.
+
+## Phase 2: design and prototype (23:15–23:45, ~30 min)
+
+Decisions:
+- **Rootfs = the DockerSandbox image.** `docker export` of `python:3.12-slim` (same digest) → `mkfs.ext4 -d`. Same Debian, Python, and GNU sed as the container, so the comparison is fair and the model sees the same environment.
+- **Shared read-only rootfs + per-conversation data disk.** `/sbin/aoa-init` mounts `/dev/vdb` and builds an overlay (lower = rootfs, upper = data disk), then `pivot_root`. Everything the model changes (`/workspace`, `/tmp`, `/root`) persists per conversation, like a container's writable layer. Rootfs images are named by content hash and never overwritten, because a snapshot must restore onto the exact rootfs it was taken with.
+- **Command path:** worker (Mac) → TCP 127.0.0.1:7781 (Lima port forward) → `fcd.py` daemon in the Lima VM (systemd, token auth) → Firecracker vsock UDS (`CONNECT 52`) → `aoa_guest.py` in the guest. JSON lines throughout. File tools run in the guest too: there is no shared filesystem.
+- **Guest PID 1** is the Python guest agent: it forks the vsock server and then only reaps, so orphans never become zombies.
+- **Timeouts:** each command runs in its own cgroup (`/sys/fs/cgroup/cmds/exec-N`); on timeout the agent writes `cgroup.kill`. This also kills processes that escaped the process group with `setsid`, which `timeout -s KILL` in DockerSandbox would miss.
+- **Limits:** 1 vCPU, 1024 MiB (Firecracker machine config), `pids.max = 256` on the commands' parent cgroup. Guest agent has `oom_score_adj -1000`, commands get 0, so the OOM killer picks the command.
+- **No network:** no `network-interfaces` in the VM config; the guest has only `lo` (brought up with an ioctl, the image has no iproute2).
+- **Hibernate:** pause → `PUT /snapshot/create` (Full) → kill Firecracker. **Wake:** new Firecracker process → `PUT /snapshot/load` (File backend, `resume_vm`) → wait for the guest agent → set the guest clock. The snapshot is deleted after a successful load, so a later crash cold-boots from disk instead of restoring stale memory over a newer disk.
+
+Results and failures:
+- First cold boot worked: Debian 13 (trixie), 1 vCPU, MemTotal 1008548 kB, only `lo`. Cold boot to ready ≈ 2.6 s.
+- Bug: `with_suffix(".tmp")` turned both `snapshot.vmstate` and `snapshot.mem` into `snapshot.tmp`, so the memory file was overwritten by the state file. Fixed with `name + ".tmp"` and cleanup on failure.
+- Snapshot of 1 GiB guest: 0.45–0.78 s. The memory file is fully allocated (1.1 GB on disk) though the guest uses ~80 MB. `fallocate --dig-holes` takes 0.16 s and shrinks it to 76 MB. Added to hibernate.
+- Restore: ~195 ms to ready (load 2 ms, then ~130 ms until the guest agent answers, page faults on the lazily mapped memory file).
+- Guest clock after restore lags by the hibernated time (observed 0.4–0.8 s skew); fixed by `set_time` on every wake.
+- **Nested-virtualization cost:** CPU-bound Python is the same speed as Docker (71 vs 68 ms for `sum(range(10**7))`), but process creation is ~50× slower: `subprocess.run(["true"])` 8.2 ms in the microVM vs 0.17 ms in Docker. Every guest page-table change faults through two hypervisor levels. A no-op `exec` costs ~26–40 ms in the guest.
+
+## Phase 3: FirecrackerSandbox and tests (23:45–00:10, ~25 min)
+
+- `agent/firecracker.py`: `FirecrackerSandbox` (exec, read_file, write_file, edit_file, environment, ensure_running, hibernate, status, remove, stats, machine_config). Guest errors map to the same exceptions as the other sandboxes (`PathOutsideSandboxError`, `FileNotFoundError`, ...). `edit_file` shares `apply_edit()` with the other sandboxes (refactored out of `_edit_confined`).
+- Hibernate modes: `snapshot`, `pause`, `none`; `stop` (the shared `SANDBOX_HIBERNATE` default) means snapshot. Wake kinds: `created`, `restored`, `unpaused`, `booted` (disk only, after a crash), `already_running`.
+- CLI: `--sandbox firecracker` for `run` and `worker`.
+- `tests/test_firecracker_sandbox.py`: 11 tests, skip if the daemon is unreachable. First run: the pids test hung because `sleep 20 &` kept the stdout pipe open and dash aborts on a failed fork; rewrote it with Python `Popen` and an intentional timeout. 81 tests pass in total.

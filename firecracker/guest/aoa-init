@@ -1,0 +1,27 @@
+#!/bin/sh
+# PID 1 of the microVM (kernel cmdline: root=/dev/vda ro init=/sbin/aoa-init).
+# The shared rootfs (/dev/vda) stays read-only; the conversation's own disk
+# (/dev/vdb) holds an overlay upper layer, so /workspace, /tmp, /root and any
+# other change persist per conversation, like a container's writable layer.
+set -e
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc
+mount -t ext4 -o noatime /dev/vdb /mnt/data
+mkdir -p /mnt/data/upper/workspace /mnt/data/work
+mount -t overlay overlay -o lowerdir=/,upperdir=/mnt/data/upper,workdir=/mnt/data/work /mnt/root
+umount /proc
+
+cd /mnt/root
+mkdir -p oldroot
+pivot_root . oldroot
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev 2>/dev/null || true
+mkdir -p /dev/shm && mount -t tmpfs -o mode=1777 shm /dev/shm
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+# The overlay keeps the old root's filesystems in use, so a lazy unmount is enough.
+umount -l /oldroot
+rmdir /oldroot 2>/dev/null || true
+
+exec /usr/local/bin/python3 -u /opt/aoa/aoa_guest.py

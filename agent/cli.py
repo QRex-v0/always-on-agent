@@ -1,6 +1,6 @@
 """Command-line entry point.
 
-    agent run "<task>" [--sandbox local|docker]      one-off task, no database
+    agent run "<task>" [--sandbox local|docker|firecracker]   one-off task, no database
     agent enqueue --conversation <id> "<text>"       queue an event for a conversation
     agent worker --once | --loop [--sandbox ...]     process queued events
     agent show --conversation <id>                   print a conversation's history and action log
@@ -19,6 +19,7 @@ import anthropic
 from agent import config, db
 from agent.llm import AnthropicLLM
 from agent.loop import run
+from agent.firecracker import FIRECRACKER_HIBERNATE_MODES, FirecrackerSandbox
 from agent.sandbox import HIBERNATE_MODES, DockerSandbox, LocalSandbox, Sandbox
 
 COMMANDS = ("run", "enqueue", "worker", "show")
@@ -35,7 +36,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Run the agent once on a task (no database).")
     p_run.add_argument("task", help="What the agent should do.")
     _add_agent_options(p_run, default_sandbox="local")
-    p_run.add_argument("--conversation", default="run", help="Conversation whose Docker sandbox to use (default: run).")
+    p_run.add_argument(
+        "--conversation", default="run", help="Conversation whose Docker or Firecracker sandbox to use (default: run)."
+    )
 
     p_enqueue = sub.add_parser("enqueue", help="Queue an event for a conversation.")
     p_enqueue.add_argument("--conversation", required=True, help="Conversation ID.")
@@ -58,9 +61,12 @@ def main(argv: list[str] | None = None) -> int:
 def _add_agent_options(p: argparse.ArgumentParser, default_sandbox: str) -> None:
     p.add_argument(
         "--sandbox",
-        choices=("local", "docker"),
+        choices=("local", "docker", "firecracker"),
         default=default_sandbox,
-        help=f"Where commands run (default: {default_sandbox}). docker: one container per conversation, no approval prompt.",
+        help=(
+            f"Where commands run (default: {default_sandbox}). docker: one container per conversation; "
+            "firecracker: one microVM per conversation (firecracker/setup.sh). Neither asks for approval."
+        ),
     )
     p.add_argument(
         "--no-approval", action="store_true", help="Local sandbox only: run shell commands without asking first."
@@ -68,9 +74,12 @@ def _add_agent_options(p: argparse.ArgumentParser, default_sandbox: str) -> None
     p.add_argument("--max-steps", type=int, default=20, help="Maximum model calls per turn (default: 20).")
     p.add_argument(
         "--hibernate",
-        choices=HIBERNATE_MODES,
+        choices=sorted(set(HIBERNATE_MODES) | set(FIRECRACKER_HIBERNATE_MODES)),
         default=None,
-        help=f"Docker sandbox only: what to do with the container after a turn (default: {config.SANDBOX_HIBERNATE}).",
+        help=(
+            f"What to do with the sandbox after a turn (default: {config.SANDBOX_HIBERNATE}). "
+            "docker: stop | pause | none; firecracker: snapshot (= stop) | pause | none."
+        ),
     )
 
 
@@ -84,6 +93,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         sandbox = DockerSandbox(args.conversation)
         wake = sandbox.ensure_running()
         print(f"sandbox: container {sandbox.name} ({wake.kind} in {wake.wake_ms} ms), workspace {sandbox.root}")
+    elif args.sandbox == "firecracker":
+        sandbox = FirecrackerSandbox(args.conversation)
+        wake = sandbox.ensure_running()
+        print(f"sandbox: microVM {sandbox.name} ({wake.kind} in {wake.wake_ms} ms)")
     else:
         sandbox = LocalSandbox(require_approval=not args.no_approval)
         print(f"sandbox: {sandbox.root}")
@@ -96,7 +109,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"API error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     finally:
-        if isinstance(sandbox, DockerSandbox):
+        if isinstance(sandbox, (DockerSandbox, FirecrackerSandbox)):
             sandbox.hibernate(args.hibernate)
 
     print("\n=== Final answer ===")
@@ -129,6 +142,8 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     sandbox: worker.SandboxSource
     if args.sandbox == "docker":
         sandbox = lambda conversation_id: DockerSandbox(conversation_id)  # noqa: E731 - one container per conversation
+    elif args.sandbox == "firecracker":
+        sandbox = lambda conversation_id: FirecrackerSandbox(conversation_id)  # noqa: E731 - one microVM per conversation
     else:
         sandbox = LocalSandbox(require_approval=not args.no_approval)
     llm = AnthropicLLM()

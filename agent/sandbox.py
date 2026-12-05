@@ -150,7 +150,15 @@ def _edit_confined(root: Path, path: str, old: str, new: str) -> str:
     if not old:
         raise EditError("old text must not be empty; use write_file to create a file")
     target = _confined(root, path)
-    text = target.read_text(encoding="utf-8")
+    updated, message = apply_edit(target.read_text(encoding="utf-8"), path, old, new)
+    target.write_text(updated, encoding="utf-8")
+    return message
+
+
+def apply_edit(text: str, path: str, old: str, new: str) -> tuple[str, str]:
+    """Replace exactly one occurrence of `old` in `text`. Returns (new text, message for the model)."""
+    if not old:
+        raise EditError("old text must not be empty; use write_file to create a file")
     count = text.count(old)
     if count == 0:
         raise EditError(f"old text not found in {path}; read the file and copy the text exactly, including whitespace")
@@ -158,8 +166,7 @@ def _edit_confined(root: Path, path: str, old: str, new: str) -> str:
         raise EditError(
             f"old text found {count} times in {path}; include more surrounding context so it matches exactly once"
         )
-    target.write_text(text.replace(old, new, 1), encoding="utf-8")
-    return f"edited {path}: replaced 1 occurrence"
+    return text.replace(old, new, 1), f"edited {path}: replaced 1 occurrence"
 
 
 # Environment probe: what the model needs to know to pick working commands.

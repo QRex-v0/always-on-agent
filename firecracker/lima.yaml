@@ -1,0 +1,17 @@
+# Lima VM that hosts the Firecracker microVMs. Firecracker needs /dev/kvm, which
+# macOS only offers inside a Linux VM with nested virtualization (vz, M3 or later).
+#   limactl start --name aoa-fc --tty=false firecracker/lima.yaml
+minimumLimaVersion: 2.0.0
+base:
+- template:_images/ubuntu-24.04
+vmType: vz
+nestedVirtualization: true
+cpus: 4
+memory: 8GiB
+disk: 40GiB
+# Nothing from the Mac is mounted, so the repo (and its .env) is not visible in the VM.
+# Files the VM needs are copied in by firecracker/setup.sh.
+mounts: []
+networkOpts:
+  # The VM cannot reach services on the Mac's loopback (PostgreSQL, for example).
+  hostLoopback: false

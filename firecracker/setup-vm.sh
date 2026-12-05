@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Runs inside the Lima VM as root (via firecracker/setup.sh). Installs Firecracker,
+# the guest kernel, the rootfs, and the aoa-fcd service. Safe to rerun.
+set -euo pipefail
+
+SRC=/tmp/aoa-fc-setup
+IMAGE_DIGEST=${1:-unknown}
+FC_VERSION=v1.18.0
+S3=https://s3.amazonaws.com/spec.ccfc.min
+KERNEL_KEY=firecracker-ci/20261202-5d68cf7f7993-0/aarch64/vmlinux-6.1.188
+OPT=/opt/aoa-fc
+STATE=/var/lib/aoa-fc
+RUN_AS=${SUDO_USER:?run with sudo from the Lima user}
+
+mkdir -p "$OPT/bin" "$OPT/rootfs" /etc/aoa-fc "$STATE/vms"
+
+if [ ! -x "$OPT/bin/firecracker-$FC_VERSION" ]; then
+    tmp=$(mktemp -d)
+    curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/$FC_VERSION/firecracker-$FC_VERSION-aarch64.tgz" \
+        | tar -xz -C "$tmp"
+    install -m 755 "$tmp/release-$FC_VERSION-aarch64/firecracker-$FC_VERSION-aarch64" "$OPT/bin/firecracker-$FC_VERSION"
+    rm -rf "$tmp"
+fi
+ln -sfn "firecracker-$FC_VERSION" "$OPT/bin/firecracker"
+
+kernel=$(basename "$KERNEL_KEY")
+if [ ! -s "$OPT/$kernel" ]; then
+    curl -fsSL -o "$OPT/$kernel.tmp" "$S3/$KERNEL_KEY"
+    mv "$OPT/$kernel.tmp" "$OPT/$kernel"
+fi
+ln -sfn "$kernel" "$OPT/vmlinux"
+
+# Rootfs: the exported image plus the guest agent. Images are named by content hash and
+# never overwritten, because a snapshotted VM must restore onto the exact rootfs it was
+# created with (each VM records its rootfs path).
+hash=$(cat "$SRC/rootfs.tar" "$SRC/aoa-init" "$SRC/aoa_guest.py" | sha256sum | cut -c1-12)
+rootfs="$OPT/rootfs/rootfs-$hash.ext4"
+if [ ! -s "$rootfs" ]; then
+    build=$(mktemp -d /var/tmp/aoa-rootfs.XXXX)
+    tar -xf "$SRC/rootfs.tar" -C "$build"
+    rm -f "$build/.dockerenv"
+    install -D -m 755 "$SRC/aoa-init" "$build/sbin/aoa-init"
+    install -D -m 644 "$SRC/aoa_guest.py" "$build/opt/aoa/aoa_guest.py"
+    mkdir -p "$build/mnt/data" "$build/mnt/root" "$build/workspace"
+    echo "$IMAGE_DIGEST" > "$build/opt/aoa/image"
+    truncate -s 1G "$rootfs.tmp"
+    mkfs.ext4 -q -F -L aoa-root -d "$build" "$rootfs.tmp"
+    mv "$rootfs.tmp" "$rootfs"
+    rm -rf "$build"
+fi
+ln -sfn "rootfs/rootfs-$hash.ext4" "$OPT/rootfs.ext4"
+
+install -m 600 -o "$RUN_AS" "$SRC/token" /etc/aoa-fc/token
+install -m 644 "$SRC/fcd.py" "$OPT/fcd.py"
+chown "$RUN_AS" "$STATE" "$STATE/vms"
+usermod -aG kvm "$RUN_AS"
+
+cat > /etc/systemd/system/aoa-fcd.service <<UNIT
+[Unit]
+Description=always-on-agent Firecracker sandbox daemon
+After=network.target
+
+[Service]
+User=$RUN_AS
+SupplementaryGroups=kvm
+ExecStart=/usr/bin/python3 $OPT/fcd.py
+# microVMs keep running across a daemon restart; the daemon finds them again by pid file.
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable aoa-fcd >/dev/null 2>&1
+systemctl restart aoa-fcd
+
+echo "firecracker: $("$OPT/bin/firecracker" --version | head -1)"
+echo "kernel:      $kernel"
+echo "rootfs:      $rootfs ($IMAGE_DIGEST)"

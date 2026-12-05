@@ -39,3 +39,5 @@ TEST_DATABASE_URL: str = _get_str("TEST_DATABASE_URL") or "postgresql:///always_
 SANDBOX_IMAGE: str = _get_str("SANDBOX_IMAGE") or "python:3.12-slim"
 SANDBOX_NETWORK: str = _get_str("SANDBOX_NETWORK") or "none"
 SANDBOX_HIBERNATE: str = _get_str("SANDBOX_HIBERNATE") or "stop"
+# The Firecracker daemon in the Lima VM (firecracker/setup.sh), forwarded to the Mac's loopback.
+FIRECRACKER_DAEMON: str = _get_str("FIRECRACKER_DAEMON") or "127.0.0.1:7781"

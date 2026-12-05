@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS events (
     finished_at       TIMESTAMPTZ,
     error             TEXT,
     sandbox_wake_ms   INT,
-    sandbox_wake_kind TEXT          -- created | started | unpaused | already_running
+    sandbox_wake_kind TEXT          -- created | started | unpaused | already_running; firecracker: restored | booted
 );
 
 -- Keeps claiming fast as done rows pile up.
