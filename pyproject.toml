@@ -6,9 +6,13 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=0.40",
+    "fastapi>=0.165.2",
     "openai>=1.50",
+    "psycopg-pool>=3.2",
     "psycopg[binary]>=3.2",
+    "pyjwt[crypto]>=2.9",
     "python-dotenv>=1.0",
+    "uvicorn>=0.30",
 ]
 
 [project.scripts]
@@ -23,7 +27,9 @@ packages = ["agent"]
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "pytest>=9.2.0",
+    "pytest-playwright>=0.10.0",
 ]
 
 [tool.pytest.ini_options]

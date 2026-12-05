@@ -4,6 +4,7 @@
     agent enqueue --conversation <id> "<text>"       queue an event for a conversation
     agent worker --once | --loop [--sandbox ...]     process queued events
     agent show --conversation <id>                   print a conversation's history and action log
+    agent web [--dev-user EMAIL]                     run the web server
 
 `uv run python -m agent.cli ...` works too. A bare task (no subcommand) means `run`.
 """
@@ -27,7 +28,8 @@ from agent.loop import run
 from agent.firecracker import FIRECRACKER_HIBERNATE_MODES, FirecrackerSandbox
 from agent.sandbox import HIBERNATE_MODES, DockerSandbox, LocalSandbox, Sandbox
 
-COMMANDS = ("run", "enqueue", "worker", "show")
+COMMANDS = ("run", "enqueue", "worker", "show", "web")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -63,8 +65,20 @@ def main(argv: list[str] | None = None) -> int:
     p_show = sub.add_parser("show", help="Print a conversation's history and action log.")
     p_show.add_argument("--conversation", required=True, help="Conversation ID.")
 
+    p_web = sub.add_parser("web", help="Run the web server.")
+    p_web.add_argument("--host", default=config.WEB_HOST, help=f"Address to bind (default: {config.WEB_HOST}).")
+    p_web.add_argument("--port", type=int, help=f"Port (default: WEB_PORT={config.WEB_PORT}; dev mode: WEB_PORT+1).")
+    p_web.add_argument(
+        "--dev-user",
+        metavar="EMAIL",
+        help="Local development only: sign every request in as EMAIL instead of checking Cloudflare Access. "
+        "Refused unless bound to loopback on a port other than WEB_PORT.",
+    )
+    p_web.add_argument("--log-file", type=Path, help="Also log to this file (rotated at 10 MB, 5 kept).")
+
     args = parser.parse_args(argv)
-    return {"run": _cmd_run, "enqueue": _cmd_enqueue, "worker": _cmd_worker, "show": _cmd_show}[args.command](args)
+    commands = {"run": _cmd_run, "enqueue": _cmd_enqueue, "worker": _cmd_worker, "show": _cmd_show, "web": _cmd_web}
+    return commands[args.command](args)
 
 
 def _add_agent_options(p: argparse.ArgumentParser, default_sandbox: str) -> None:
@@ -174,6 +188,36 @@ def _cmd_worker(args: argparse.Namespace) -> int:
                 worker.run_forever(conn, listen_conn, sandbox, llm, **options)
             except KeyboardInterrupt:
                 return 130
+    return 0
+
+
+def dev_mode_problem(host: str, port: int, prod_port: int) -> str | None:
+    """Why dev mode must not start with this binding, or None if it may."""
+    if host not in LOOPBACK_HOSTS:
+        return f"dev mode only binds to loopback ({', '.join(LOOPBACK_HOSTS)}), not {host}"
+    if port == prod_port:
+        return f"dev mode can't use WEB_PORT ({prod_port}), the port the Cloudflare tunnel points at"
+    return None
+
+
+def _cmd_web(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from agent.web.app import create_app
+    from agent.web.settings import WebSettings
+
+    setup_logging(args.log_file)
+    port = args.port or (config.WEB_PORT + 1 if args.dev_user else config.WEB_PORT)
+    if args.dev_user:
+        problem = dev_mode_problem(args.host, port, config.WEB_PORT)
+        if problem:
+            print(f"refusing to start: {problem}", file=sys.stderr)
+            return 2
+    app = create_app(WebSettings.from_config(dev_user=args.dev_user))
+    uvicorn.run(
+        app, host=args.host, port=port, proxy_headers=False, server_header=False,
+        timeout_graceful_shutdown=5, log_config=None,
+    )
     return 0
 
 
