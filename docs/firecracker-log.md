@@ -82,3 +82,12 @@ Read docs/firecracker-review.md (the monitor's review). Findings and what I did:
 - **Low, daemon token inside the repo** (`data/firecracker/token`, mode 600): a `--sandbox local` shell command could read it, same class as `.env`. Not fixed; documented.
 - Note on independence: I read the review file, so findings after this point are not independent of the author.
 
+## Phase 8: benchmark, real-API run, docs (23:40–23:53, ~13 min)
+
+- `scripts/bench_firecracker.py`: Firecracker (snapshot with uffd and file backends, pause, template create, cold create) and Docker (stop, pause, create), 20 cycles each, idle and with a 256 MiB background process. Raw output is in `docs/bench/`. Headline: ready p50 is 212 ms for a Firecracker restore vs 134 ms for `docker start`, but only the snapshot keeps the process (20/20 vs 0/20) with 0 RAM asleep.
+- Bug found by the benchmark: `FirecrackerSandbox.ensure_running()` measured `wake_ms` before the probe on create, while DockerSandbox includes it. Fixed so creates compare equally.
+- Real-API run (`worker --once --sandbox firecracker`, conversation `fc-fib1`): event 3 `created` in 255 ms, 3 steps, `write_file` then `python3 fib.py && sed -i 's/range(10)/range(15)/' fib.py && ... python3 fib.py` (10 then 15 numbers). Event 4 `restored` in 103 ms, `python3 fib.py | tail -n 1` → 377. The VM `fc-fib1` is left hibernated as evidence.
+- Final checks: 84 tests pass, break-it 10/10 (`docs/bench/fc-break-it.txt`).
+- Wrote docs/firecracker.md; README gets a short section and links; BACKLOG gets Firecracker follow-ups.
+
+Total time on the goal: 23:02–23:53, about 51 minutes.

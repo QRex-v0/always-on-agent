@@ -1,0 +1,13 @@
+firecracker: Firecracker v1.18.0, kernel vmlinux-6.1.188, rootfs rootfs-039312563234.ext4
+docker:      29.8.2 (orbstack)
+image:       python:3.12-slim; cycles/mode: 20; hold: 0 MiB
+
+mode                          wake p50    p95 ready p50    p95 sleep p50    p95 RAM awake RAM asleep disk asleep   kept
+fc snapshot/restore (uffd)         132    173       212    262       608    679       76M         0M         71M      -
+fc snapshot/restore (file)         345    398       660    756       761    805       35M         0M         71M      -
+fc pause/unpause                     2      3         6     27         1      1       76M        76M          0M      -
+fc remove/create (template)        238    250       268    279         9      9       77M         0M          0M      -
+fc remove/create (cold boot)       365    374       368    377         5      9       89M         0M          0M      -
+docker stop/start                   97    108       134    148       127    137        1M         0M          0M      -
+docker pause/unpause                90     94       147    157       104    110        2M         2M          0M      -
+docker remove/create               204    225       240    259       119    133        1M         0M          0M      -

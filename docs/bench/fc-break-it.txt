@@ -1,0 +1,42 @@
+timeout-killpg         OK  (test failed as intended)
+    protection: timeout kills the command's cgroup, not just its process group
+    test:       test_timeout_kills_whole_process_tree -> FAILED
+    first E:    E           agent.firecracker.FirecrackerError: timed out
+env-inherited          OK  (test failed as intended)
+    protection: commands get a fixed environment, not PID 1's
+    test:       test_no_secrets_in_guest -> FAILED
+    first E:    E       AssertionError: assert ['HOME', 'LAN...', 'PWD', ...] == ['HOME', 'LAN...'PATH', 'PWD']
+secret-in-boot-args    OK  (test failed as intended)
+    protection: nothing secret on the kernel command line (it becomes PID 1's environment)
+    test:       test_no_secrets_in_guest -> FAILED
+    first E:    E       assert not True
+client-forwards-env    OK  (test failed as intended)
+    protection: the client sends only the command, never the worker's environment
+    test:       test_client_sends_no_environment -> FAILED
+    first E:    E       assert not True
+network-device         OK  (test failed as intended)
+    protection: the VM has no network device
+    test:       test_no_network_device -> FAILED
+    first E:    E       AssertionError: assert not [{'iface_id': 'eth0', 'host_dev_name': 'aoa-tap0', 'guest_mac': None, 'mtu': None, ...}]
+no-pids-limit          OK  (test failed as intended)
+    protection: commands share pids.max = 256
+    test:       test_resource_limits -> FAILED
+    first E:    E       AssertionError: assert 'max' == '256'
+more-memory            OK  (test failed as intended)
+    protection: the VM has 1 GiB
+    test:       test_resource_limits -> FAILED
+    first E:    E       AssertionError: assert 0 != 0
+no-sync                OK  (test failed as intended)
+    protection: every command and file write is flushed to the data disk
+    test:       test_writes_survive_a_crash_after_restore -> FAILED
+    first E:    E       AssertionError: assert 'by-shell\n' == 'by-shell\nagain\n'
+file-backend           OK  (test failed as intended)
+    protection: restores copy memory into anonymous huge-page memory (uffd), not file-backed 4 KiB pages
+    test:       test_restored_vm_runs_at_full_speed -> FAILED
+    first E:    E       AssertionError: process spawn takes 10.5 ms after restore
+no-clock-sync          OK  (test failed as intended)
+    protection: the guest clock is reset after a restore
+    test:       test_snapshot_keeps_processes_and_memory -> FAILED
+    first E:    E       assert 9.065340995788574 < 1.0
+
+10/10 protections are guarded by a failing test

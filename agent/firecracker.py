@@ -115,11 +115,10 @@ class FirecrackerSandbox:
         """Wake the VM. Kinds: created, restored (from a memory snapshot), unpaused, booted, already_running."""
         start = time.perf_counter()
         resp = self._call("ensure_running", timeout=_LIFECYCLE_TIMEOUT_S)
-        wake_ms = round((time.perf_counter() - start) * 1000)
         self.last_wake_phases = resp["phases"]
         if resp["kind"] == "created":
-            self._probe()
-        return WakeResult(wake_ms, resp["kind"])
+            self._probe()  # counted in wake_ms, as in DockerSandbox
+        return WakeResult(round((time.perf_counter() - start) * 1000), resp["kind"])
 
     def hibernate(self, mode: str | None = None) -> None:
         mode = mode or config.SANDBOX_HIBERNATE

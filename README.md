@@ -21,6 +21,7 @@ flowchart LR
 | PostgreSQL | `agent/schema.sql`, `agent/db.py` | Durable state: event queue, conversation history, audit log, cost log |
 | Worker | `agent/worker.py`, `agent/loop.py` | Agent loop: runs one turn per event, then stops; holds the API keys |
 | Docker sandbox | `agent/sandbox.py` (`DockerSandbox`) | Computer: where model-chosen commands run, isolated and asleep between turns |
+| Firecracker sandbox (alternative) | `agent/firecracker.py`, `firecracker/` | Computer, as a microVM per conversation that sleeps as a memory snapshot ([docs/firecracker.md](docs/firecracker.md)) |
 | Anthropic API | `agent/llm.py` | The model |
 
 All three roles (state, loop, sandbox) run on one Mac mini today, but they are separated in the code. The database is reached only through `DATABASE_URL`, and the worker keeps no local state, so moving the database or adding workers is a config change. Moving the sandboxes to another Docker host also needs the workspace directory to be shared, because the file tools write the workspace on the worker's side.
@@ -36,6 +37,8 @@ All three roles (state, loop, sandbox) run on one Mac mini today, but they are s
 **Messages in one transaction, actions as they happen.** A turn's messages are written in one transaction, together with marking the event `done`, so a failed or crashed attempt leaves no partial history and a retry starts clean. `action_log` is written as the turn runs: an `intent` row before each tool call and `done`/`failed` after. It is never deleted, so it is the audit trail of every attempt. Each model call gets its own `llm_calls` row, committed right away, so failed attempts still show their cost.
 
 **One container per conversation.** Each conversation gets a long-lived container, `aoa-<conversation_id>`, with its workspace bind-mounted at `/workspace`. The container runs with `--network none`, `--memory 1g`, `--cpus 1`, and `--pids-limit 256`. No environment variables are passed in, and commands run under `env -i` with only `PATH`, `LANG`, and `HOME`, so the API keys never reach it. `--init` makes `docker stop` fast, because `sleep infinity` as PID 1 would ignore SIGTERM. Between turns the container is stopped (or paused, per `SANDBOX_HIBERNATE`). Because the container is the safety boundary, its commands run without an approval prompt.
+
+**Firecracker microVMs as an alternative sandbox.** `--sandbox firecracker` gives each conversation its own microVM inside a Lima VM, because `/dev/kvm` exists on macOS only inside a nested-virtualization VM. Hibernating writes a memory snapshot and exits the VM, so it uses no RAM while asleep. Waking restores the snapshot with running processes intact, ready in about 210 ms, against about 135 ms for `docker start`, which loses them. Design, measurements, and what went wrong are in [docs/firecracker.md](docs/firecracker.md).
 
 **Timeouts enforced inside the container.** Killing the host-side `docker exec` client does not stop the process in the container. Each command therefore runs as `timeout -s KILL <n> sh -c <cmd>` inside the container, which kills the command's whole process group. A host-side timeout of n + 5 s is only a backstop.
 
@@ -82,7 +85,7 @@ The code was written by coding agents (Factory Droid) working in [Rex](https://w
 
 ## Run it
 
-Prerequisites: [uv](https://docs.astral.sh/uv/), PostgreSQL 17, and Docker or OrbStack.
+Prerequisites: [uv](https://docs.astral.sh/uv/), PostgreSQL 17, and Docker or OrbStack. For the Firecracker sandbox, also [Lima](https://lima-vm.io/) (`brew install lima`), then run `firecracker/setup.sh` once.
 
 ```sh
 uv sync
@@ -109,7 +112,7 @@ Tests:
 uv run pytest
 ```
 
-The tests use a scripted fake model and make no API calls. The database tests truncate all tables in `TEST_DATABASE_URL` before each test, so never point it at a database you care about. The Docker tests skip, with the reason, if Docker or the sandbox image is unavailable.
+The tests use a scripted fake model and make no API calls. The database tests truncate all tables in `TEST_DATABASE_URL` before each test, so never point it at a database you care about. The Docker tests skip, with the reason, if Docker or the sandbox image is unavailable. The Firecracker tests skip if the daemon in the Lima VM is unreachable.
 
 ## Limitations and next steps
 
@@ -118,5 +121,5 @@ The full list is in [BACKLOG.md](BACKLOG.md). The top five:
 1. **Context compaction.** History grows without bound and is resent every turn.
 2. **Prompt caching.** The fixed prefix (about 1.2k tokens) is above the cache minimum, but `cache_control` is not set yet.
 3. **Async approval.** Replace the blocking stdin prompt with an `awaiting_approval` state, ahead of tools with external side effects.
-4. **Firecracker snapshots.** Start with the headless-browser experiment, which measures "wake to browser ready" for stop/start vs pause/unpause.
+4. **Headless-browser wake experiment.** The Firecracker snapshot backend exists now ([docs/firecracker.md](docs/firecracker.md)). Next, measure "wake to browser ready" with a browser held in memory, against Docker stop/start and pause.
 5. **Comparison with Grok Bot and Muse.** Compare where the agent loop runs, sandbox technology, state storage, wake triggers, and sleep strategy.

@@ -1,0 +1,1485 @@
+{
+ "hold_mib": 256,
+ "results": [
+  {
+   "mode": "fc snapshot/restore (uffd)",
+   "rows": [
+    {
+     "sleep_ms": 586,
+     "wake_ms": 214,
+     "ready_ms": 299,
+     "awake_ram_mib": 333.6640625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.1640625,
+     "kept": true
+    },
+    {
+     "sleep_ms": 632,
+     "wake_ms": 203,
+     "ready_ms": 267,
+     "awake_ram_mib": 336.62109375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.59765625,
+     "kept": true
+    },
+    {
+     "sleep_ms": 612,
+     "wake_ms": 229,
+     "ready_ms": 304,
+     "awake_ram_mib": 332.80078125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.69140625,
+     "kept": true
+    },
+    {
+     "sleep_ms": 513,
+     "wake_ms": 227,
+     "ready_ms": 304,
+     "awake_ram_mib": 332.71484375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.703125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 625,
+     "wake_ms": 223,
+     "ready_ms": 298,
+     "awake_ram_mib": 334.80078125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.7265625,
+     "kept": true
+    },
+    {
+     "sleep_ms": 586,
+     "wake_ms": 213,
+     "ready_ms": 265,
+     "awake_ram_mib": 332.70703125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.73828125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 615,
+     "wake_ms": 218,
+     "ready_ms": 271,
+     "awake_ram_mib": 332.79296875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.73046875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 577,
+     "wake_ms": 218,
+     "ready_ms": 300,
+     "awake_ram_mib": 332.8046875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.73828125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 672,
+     "wake_ms": 233,
+     "ready_ms": 309,
+     "awake_ram_mib": 332.734375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.73046875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 940,
+     "wake_ms": 241,
+     "ready_ms": 301,
+     "awake_ram_mib": 334.8125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.75,
+     "kept": true
+    },
+    {
+     "sleep_ms": 592,
+     "wake_ms": 263,
+     "ready_ms": 329,
+     "awake_ram_mib": 334.703125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.7421875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 527,
+     "wake_ms": 231,
+     "ready_ms": 281,
+     "awake_ram_mib": 334.7109375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.7421875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 552,
+     "wake_ms": 225,
+     "ready_ms": 278,
+     "awake_ram_mib": 334.84765625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.73046875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 613,
+     "wake_ms": 248,
+     "ready_ms": 323,
+     "awake_ram_mib": 332.83203125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.7421875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 671,
+     "wake_ms": 224,
+     "ready_ms": 299,
+     "awake_ram_mib": 332.82421875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.75,
+     "kept": true
+    },
+    {
+     "sleep_ms": 622,
+     "wake_ms": 237,
+     "ready_ms": 311,
+     "awake_ram_mib": 332.80859375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.75,
+     "kept": true
+    },
+    {
+     "sleep_ms": 657,
+     "wake_ms": 227,
+     "ready_ms": 301,
+     "awake_ram_mib": 334.82421875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.76171875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 643,
+     "wake_ms": 228,
+     "ready_ms": 313,
+     "awake_ram_mib": 334.72265625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.7578125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 638,
+     "wake_ms": 235,
+     "ready_ms": 311,
+     "awake_ram_mib": 334.98828125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.828125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 658,
+     "wake_ms": 230,
+     "ready_ms": 303,
+     "awake_ram_mib": 332.90234375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.81640625,
+     "kept": true
+    }
+   ]
+  },
+  {
+   "mode": "fc snapshot/restore (file)",
+   "rows": [
+    {
+     "sleep_ms": 696,
+     "wake_ms": 372,
+     "ready_ms": 730,
+     "awake_ram_mib": 335.66796875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.18359375,
+     "kept": true
+    },
+    {
+     "sleep_ms": 798,
+     "wake_ms": 334,
+     "ready_ms": 636,
+     "awake_ram_mib": 37.609375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.5859375,
+     "kept": true
+    },
+    {
+     "sleep_ms": 816,
+     "wake_ms": 351,
+     "ready_ms": 666,
+     "awake_ram_mib": 37.5859375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.62890625,
+     "kept": true
+    },
+    {
+     "sleep_ms": 811,
+     "wake_ms": 336,
+     "ready_ms": 678,
+     "awake_ram_mib": 35.38671875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.64453125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 803,
+     "wake_ms": 406,
+     "ready_ms": 750,
+     "awake_ram_mib": 37.28125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.67578125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 791,
+     "wake_ms": 399,
+     "ready_ms": 712,
+     "awake_ram_mib": 38.140625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.68359375,
+     "kept": true
+    },
+    {
+     "sleep_ms": 736,
+     "wake_ms": 416,
+     "ready_ms": 731,
+     "awake_ram_mib": 35.43359375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.69921875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 721,
+     "wake_ms": 371,
+     "ready_ms": 728,
+     "awake_ram_mib": 37.54296875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.70703125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 830,
+     "wake_ms": 344,
+     "ready_ms": 644,
+     "awake_ram_mib": 37.37890625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.71875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 808,
+     "wake_ms": 337,
+     "ready_ms": 657,
+     "awake_ram_mib": 37.359375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.72265625,
+     "kept": true
+    },
+    {
+     "sleep_ms": 815,
+     "wake_ms": 358,
+     "ready_ms": 662,
+     "awake_ram_mib": 35.5,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.734375,
+     "kept": true
+    },
+    {
+     "sleep_ms": 792,
+     "wake_ms": 361,
+     "ready_ms": 685,
+     "awake_ram_mib": 35.8203125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.73046875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 806,
+     "wake_ms": 376,
+     "ready_ms": 703,
+     "awake_ram_mib": 37.91015625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.73046875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 783,
+     "wake_ms": 345,
+     "ready_ms": 659,
+     "awake_ram_mib": 35.453125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.73828125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 782,
+     "wake_ms": 337,
+     "ready_ms": 658,
+     "awake_ram_mib": 35.34765625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.73828125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 776,
+     "wake_ms": 346,
+     "ready_ms": 674,
+     "awake_ram_mib": 35.36328125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.7421875,
+     "kept": true
+    },
+    {
+     "sleep_ms": 776,
+     "wake_ms": 362,
+     "ready_ms": 650,
+     "awake_ram_mib": 37.51171875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.734375,
+     "kept": true
+    },
+    {
+     "sleep_ms": 786,
+     "wake_ms": 390,
+     "ready_ms": 722,
+     "awake_ram_mib": 37.91796875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.734375,
+     "kept": true
+    },
+    {
+     "sleep_ms": 801,
+     "wake_ms": 308,
+     "ready_ms": 638,
+     "awake_ram_mib": 35.359375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.73828125,
+     "kept": true
+    },
+    {
+     "sleep_ms": 801,
+     "wake_ms": 373,
+     "ready_ms": 668,
+     "awake_ram_mib": 37.2578125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 329.7421875,
+     "kept": true
+    }
+   ]
+  },
+  {
+   "mode": "fc pause/unpause",
+   "rows": [
+    {
+     "sleep_ms": 1,
+     "wake_ms": 4,
+     "ready_ms": 40,
+     "awake_ram_mib": 333.66796875,
+     "asleep_ram_mib": 333.66796875,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 5,
+     "awake_ram_mib": 334.39453125,
+     "asleep_ram_mib": 334.39453125,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 7,
+     "awake_ram_mib": 334.47265625,
+     "asleep_ram_mib": 334.47265625,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 16,
+     "awake_ram_mib": 334.5703125,
+     "asleep_ram_mib": 334.5703125,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 5,
+     "awake_ram_mib": 334.5859375,
+     "asleep_ram_mib": 334.5859375,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 5,
+     "awake_ram_mib": 334.8515625,
+     "asleep_ram_mib": 334.8515625,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 16,
+     "awake_ram_mib": 334.8828125,
+     "asleep_ram_mib": 334.8828125,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 5,
+     "awake_ram_mib": 334.90234375,
+     "asleep_ram_mib": 334.90234375,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 3,
+     "ready_ms": 25,
+     "awake_ram_mib": 334.9140625,
+     "asleep_ram_mib": 334.9140625,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 6,
+     "awake_ram_mib": 334.91796875,
+     "asleep_ram_mib": 334.91796875,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 4,
+     "awake_ram_mib": 335.28125,
+     "asleep_ram_mib": 335.28125,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 5,
+     "awake_ram_mib": 335.296875,
+     "asleep_ram_mib": 335.296875,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 4,
+     "awake_ram_mib": 335.3125,
+     "asleep_ram_mib": 335.3125,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 5,
+     "awake_ram_mib": 335.328125,
+     "asleep_ram_mib": 335.328125,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 4,
+     "awake_ram_mib": 335.3359375,
+     "asleep_ram_mib": 335.3359375,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 4,
+     "awake_ram_mib": 335.33984375,
+     "asleep_ram_mib": 335.33984375,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 4,
+     "awake_ram_mib": 335.34375,
+     "asleep_ram_mib": 335.34375,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 3,
+     "ready_ms": 6,
+     "awake_ram_mib": 335.34765625,
+     "asleep_ram_mib": 335.3828125,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 4,
+     "awake_ram_mib": 335.421875,
+     "asleep_ram_mib": 335.421875,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 1,
+     "wake_ms": 2,
+     "ready_ms": 5,
+     "awake_ram_mib": 335.4453125,
+     "asleep_ram_mib": 335.4453125,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    }
+   ]
+  },
+  {
+   "mode": "fc remove/create (template)",
+   "rows": [
+    {
+     "sleep_ms": 9,
+     "wake_ms": 238,
+     "ready_ms": 269,
+     "awake_ram_mib": 333.671875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 238,
+     "ready_ms": 277,
+     "awake_ram_mib": 335.6953125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 252,
+     "ready_ms": 277,
+     "awake_ram_mib": 335.66015625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 5,
+     "wake_ms": 250,
+     "ready_ms": 276,
+     "awake_ram_mib": 335.68359375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 5,
+     "wake_ms": 249,
+     "ready_ms": 276,
+     "awake_ram_mib": 335.68359375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 246,
+     "ready_ms": 277,
+     "awake_ram_mib": 333.6875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 5,
+     "wake_ms": 238,
+     "ready_ms": 268,
+     "awake_ram_mib": 333.69921875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 249,
+     "ready_ms": 288,
+     "awake_ram_mib": 335.67578125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 238,
+     "ready_ms": 279,
+     "awake_ram_mib": 335.6875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 226,
+     "ready_ms": 257,
+     "awake_ram_mib": 335.67578125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 242,
+     "ready_ms": 272,
+     "awake_ram_mib": 333.69140625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 238,
+     "ready_ms": 268,
+     "awake_ram_mib": 333.6953125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 5,
+     "wake_ms": 247,
+     "ready_ms": 278,
+     "awake_ram_mib": 333.77734375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 251,
+     "ready_ms": 277,
+     "awake_ram_mib": 335.6796875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 5,
+     "wake_ms": 240,
+     "ready_ms": 269,
+     "awake_ram_mib": 335.75390625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 251,
+     "ready_ms": 275,
+     "awake_ram_mib": 335.67578125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 18,
+     "wake_ms": 240,
+     "ready_ms": 271,
+     "awake_ram_mib": 335.7421875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 247,
+     "ready_ms": 278,
+     "awake_ram_mib": 333.70703125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 236,
+     "ready_ms": 269,
+     "awake_ram_mib": 335.6796875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 251,
+     "ready_ms": 278,
+     "awake_ram_mib": 333.74609375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    }
+   ]
+  },
+  {
+   "mode": "fc remove/create (cold boot)",
+   "rows": [
+    {
+     "sleep_ms": 9,
+     "wake_ms": 372,
+     "ready_ms": 375,
+     "awake_ram_mib": 335.62890625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 3,
+     "wake_ms": 380,
+     "ready_ms": 383,
+     "awake_ram_mib": 344.73828125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 372,
+     "ready_ms": 375,
+     "awake_ram_mib": 344.73046875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 370,
+     "ready_ms": 373,
+     "awake_ram_mib": 344.7421875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 371,
+     "ready_ms": 374,
+     "awake_ram_mib": 346.72265625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 372,
+     "ready_ms": 375,
+     "awake_ram_mib": 346.7265625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 3,
+     "wake_ms": 371,
+     "ready_ms": 374,
+     "awake_ram_mib": 346.72265625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 369,
+     "ready_ms": 372,
+     "awake_ram_mib": 344.74609375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 2,
+     "wake_ms": 371,
+     "ready_ms": 375,
+     "awake_ram_mib": 346.73828125,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 3,
+     "wake_ms": 373,
+     "ready_ms": 376,
+     "awake_ram_mib": 346.73046875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 371,
+     "ready_ms": 374,
+     "awake_ram_mib": 346.71875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 372,
+     "ready_ms": 375,
+     "awake_ram_mib": 346.75,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 371,
+     "ready_ms": 374,
+     "awake_ram_mib": 346.7265625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 2,
+     "wake_ms": 370,
+     "ready_ms": 373,
+     "awake_ram_mib": 346.73046875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 372,
+     "ready_ms": 375,
+     "awake_ram_mib": 346.7421875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 372,
+     "ready_ms": 374,
+     "awake_ram_mib": 344.75390625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 379,
+     "ready_ms": 382,
+     "awake_ram_mib": 346.71875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 383,
+     "ready_ms": 386,
+     "awake_ram_mib": 348.75390625,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 2,
+     "wake_ms": 370,
+     "ready_ms": 373,
+     "awake_ram_mib": 346.73046875,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 9,
+     "wake_ms": 372,
+     "ready_ms": 375,
+     "awake_ram_mib": 344.74609375,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    }
+   ]
+  },
+  {
+   "mode": "docker stop/start",
+   "rows": [
+    {
+     "sleep_ms": 134,
+     "wake_ms": 92,
+     "ready_ms": 125,
+     "awake_ram_mib": 261.4,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 134,
+     "wake_ms": 100,
+     "ready_ms": 135,
+     "awake_ram_mib": 260.7,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 132,
+     "wake_ms": 94,
+     "ready_ms": 131,
+     "awake_ram_mib": 260.7,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 132,
+     "wake_ms": 105,
+     "ready_ms": 142,
+     "awake_ram_mib": 260.7,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 130,
+     "wake_ms": 94,
+     "ready_ms": 135,
+     "awake_ram_mib": 260.7,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 125,
+     "wake_ms": 98,
+     "ready_ms": 137,
+     "awake_ram_mib": 260.9,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 137,
+     "wake_ms": 97,
+     "ready_ms": 134,
+     "awake_ram_mib": 260.9,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 134,
+     "wake_ms": 104,
+     "ready_ms": 141,
+     "awake_ram_mib": 260.6,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 130,
+     "wake_ms": 101,
+     "ready_ms": 143,
+     "awake_ram_mib": 261.0,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 131,
+     "wake_ms": 101,
+     "ready_ms": 139,
+     "awake_ram_mib": 260.9,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 132,
+     "wake_ms": 108,
+     "ready_ms": 146,
+     "awake_ram_mib": 260.8,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 133,
+     "wake_ms": 92,
+     "ready_ms": 129,
+     "awake_ram_mib": 260.9,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 131,
+     "wake_ms": 88,
+     "ready_ms": 124,
+     "awake_ram_mib": 260.5,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 131,
+     "wake_ms": 102,
+     "ready_ms": 141,
+     "awake_ram_mib": 260.5,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 128,
+     "wake_ms": 94,
+     "ready_ms": 139,
+     "awake_ram_mib": 261.0,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 122,
+     "wake_ms": 92,
+     "ready_ms": 130,
+     "awake_ram_mib": 261.1,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 97,
+     "wake_ms": 94,
+     "ready_ms": 129,
+     "awake_ram_mib": 260.9,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 81,
+     "wake_ms": 84,
+     "ready_ms": 119,
+     "awake_ram_mib": 261.0,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 132,
+     "wake_ms": 101,
+     "ready_ms": 142,
+     "awake_ram_mib": 260.3,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 134,
+     "wake_ms": 105,
+     "ready_ms": 143,
+     "awake_ram_mib": 260.9,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    }
+   ]
+  },
+  {
+   "mode": "docker pause/unpause",
+   "rows": [
+    {
+     "sleep_ms": 87,
+     "wake_ms": 60,
+     "ready_ms": 116,
+     "awake_ram_mib": 261.4,
+     "asleep_ram_mib": 261.4,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 106,
+     "wake_ms": 91,
+     "ready_ms": 150,
+     "awake_ram_mib": 261.7,
+     "asleep_ram_mib": 261.6,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 111,
+     "wake_ms": 93,
+     "ready_ms": 156,
+     "awake_ram_mib": 261.6,
+     "asleep_ram_mib": 261.6,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 104,
+     "wake_ms": 96,
+     "ready_ms": 147,
+     "awake_ram_mib": 261.9,
+     "asleep_ram_mib": 261.9,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 96,
+     "wake_ms": 91,
+     "ready_ms": 141,
+     "awake_ram_mib": 261.4,
+     "asleep_ram_mib": 261.3,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 105,
+     "wake_ms": 88,
+     "ready_ms": 149,
+     "awake_ram_mib": 261.5,
+     "asleep_ram_mib": 261.5,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 90,
+     "wake_ms": 91,
+     "ready_ms": 145,
+     "awake_ram_mib": 261.4,
+     "asleep_ram_mib": 261.3,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 79,
+     "wake_ms": 87,
+     "ready_ms": 146,
+     "awake_ram_mib": 261.3,
+     "asleep_ram_mib": 261.2,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 91,
+     "wake_ms": 76,
+     "ready_ms": 131,
+     "awake_ram_mib": 261.8,
+     "asleep_ram_mib": 261.8,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 106,
+     "wake_ms": 94,
+     "ready_ms": 154,
+     "awake_ram_mib": 261.4,
+     "asleep_ram_mib": 261.4,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 90,
+     "wake_ms": 88,
+     "ready_ms": 147,
+     "awake_ram_mib": 261.0,
+     "asleep_ram_mib": 261.0,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 104,
+     "wake_ms": 92,
+     "ready_ms": 156,
+     "awake_ram_mib": 261.5,
+     "asleep_ram_mib": 261.4,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 106,
+     "wake_ms": 95,
+     "ready_ms": 153,
+     "awake_ram_mib": 261.8,
+     "asleep_ram_mib": 261.8,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 109,
+     "wake_ms": 80,
+     "ready_ms": 133,
+     "awake_ram_mib": 261.5,
+     "asleep_ram_mib": 261.5,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 108,
+     "wake_ms": 92,
+     "ready_ms": 146,
+     "awake_ram_mib": 261.5,
+     "asleep_ram_mib": 261.5,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 91,
+     "wake_ms": 86,
+     "ready_ms": 146,
+     "awake_ram_mib": 261.4,
+     "asleep_ram_mib": 261.4,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 106,
+     "wake_ms": 97,
+     "ready_ms": 153,
+     "awake_ram_mib": 261.4,
+     "asleep_ram_mib": 261.4,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 106,
+     "wake_ms": 93,
+     "ready_ms": 158,
+     "awake_ram_mib": 261.7,
+     "asleep_ram_mib": 261.7,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 104,
+     "wake_ms": 96,
+     "ready_ms": 153,
+     "awake_ram_mib": 261.5,
+     "asleep_ram_mib": 261.5,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    },
+    {
+     "sleep_ms": 93,
+     "wake_ms": 91,
+     "ready_ms": 150,
+     "awake_ram_mib": 261.8,
+     "asleep_ram_mib": 261.7,
+     "asleep_disk_mib": 0.0,
+     "kept": true
+    }
+   ]
+  },
+  {
+   "mode": "docker remove/create",
+   "rows": [
+    {
+     "sleep_ms": 126,
+     "wake_ms": 199,
+     "ready_ms": 230,
+     "awake_ram_mib": 261.8,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 128,
+     "wake_ms": 208,
+     "ready_ms": 247,
+     "awake_ram_mib": 261.8,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 131,
+     "wake_ms": 208,
+     "ready_ms": 238,
+     "awake_ram_mib": 261.5,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 125,
+     "wake_ms": 200,
+     "ready_ms": 234,
+     "awake_ram_mib": 261.3,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 130,
+     "wake_ms": 219,
+     "ready_ms": 253,
+     "awake_ram_mib": 261.5,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 127,
+     "wake_ms": 202,
+     "ready_ms": 234,
+     "awake_ram_mib": 261.9,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 128,
+     "wake_ms": 194,
+     "ready_ms": 229,
+     "awake_ram_mib": 261.6,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 132,
+     "wake_ms": 211,
+     "ready_ms": 245,
+     "awake_ram_mib": 261.2,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 124,
+     "wake_ms": 211,
+     "ready_ms": 246,
+     "awake_ram_mib": 261.3,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 129,
+     "wake_ms": 199,
+     "ready_ms": 231,
+     "awake_ram_mib": 261.9,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 125,
+     "wake_ms": 204,
+     "ready_ms": 241,
+     "awake_ram_mib": 261.6,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 134,
+     "wake_ms": 205,
+     "ready_ms": 237,
+     "awake_ram_mib": 261.2,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 132,
+     "wake_ms": 205,
+     "ready_ms": 242,
+     "awake_ram_mib": 261.4,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 127,
+     "wake_ms": 203,
+     "ready_ms": 235,
+     "awake_ram_mib": 261.7,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 139,
+     "wake_ms": 213,
+     "ready_ms": 243,
+     "awake_ram_mib": 260.7,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 129,
+     "wake_ms": 212,
+     "ready_ms": 249,
+     "awake_ram_mib": 261.0,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 127,
+     "wake_ms": 197,
+     "ready_ms": 228,
+     "awake_ram_mib": 262.3,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 120,
+     "wake_ms": 200,
+     "ready_ms": 233,
+     "awake_ram_mib": 261.2,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 128,
+     "wake_ms": 198,
+     "ready_ms": 233,
+     "awake_ram_mib": 261.6,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    },
+    {
+     "sleep_ms": 128,
+     "wake_ms": 196,
+     "ready_ms": 230,
+     "awake_ram_mib": 261.3,
+     "asleep_ram_mib": 0.0,
+     "asleep_disk_mib": 0.0,
+     "kept": false
+    }
+   ]
+  }
+ ]
+}

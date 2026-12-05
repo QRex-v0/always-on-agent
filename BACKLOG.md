@@ -11,7 +11,8 @@ Parking lot for known gaps and ideas. Not being worked on now; pick items up del
 - **Optional experiment:** a SQLite backend behind the same `db` interface.
 - Compare sandbox wake latency on OrbStack vs Docker Desktop with `bench_wake.py` (same code, different runtime).
 - **Real schema migrations.** Adopt numbered SQL files plus a `schema_migrations` table before the first real user data exists. Today `schema.sql` holds only `CREATE ... IF NOT EXISTS` statements, so a column change on an existing database needs a manual reset.
-- **Headless-browser wake experiment.** Measure "wake to browser ready" for stop/start vs pause/unpause with a headless browser in the container. This is where Firecracker memory snapshots should pay off.
+- **Headless-browser wake experiment.** Measure "wake to browser ready" for Docker stop/start and pause/unpause against a Firecracker snapshot restore (`scripts/bench_firecracker.py` with a browser instead of `--hold-mib`). This is where memory snapshots should pay off. Needs a rootfs with a browser.
+- **Firecracker follow-ups** (see docs/firecracker.md, Limitations): garbage-collect data disks and snapshots of old conversations; a network option (tap + NAT in the Lima VM); the jailer; on-demand uffd loading for VMs with GiBs in use; move the daemon token out of the repo; run on a Linux host without Lima and compare.
 - **Compare implementations with Grok Bot and Muse:** where the agent loop runs, sandbox technology, state storage, wake triggers, and sleep strategy.
 - Reuse one HTTP client across events in the worker; check whether the first model call of each turn is slower (TLS setup).
 - **Prompt caching.** The fixed prefix is now ~1.2k tokens, above the cache minimum; add `cache_control` and measure per-turn input cost before/after.
