@@ -113,7 +113,11 @@ class StepInfo:
 
 
 class TurnObserver(Protocol):
-    """Hooks for durable bookkeeping. An exception from any hook aborts the run."""
+    """Hooks for durable bookkeeping. An exception from any hook aborts the run.
+
+    An observer may also define on_text_delta(step_no, text). It receives the model's
+    text as it streams, when the model supports streaming (llm.streams_text).
+    """
 
     def on_step(self, step_no: int) -> None: ...
 
@@ -150,8 +154,12 @@ def run(
         steps = step_no
         if observer:
             observer.on_step(step_no)
+        call_kwargs: dict[str, Any] = {}
+        on_delta = getattr(observer, "on_text_delta", None)
+        if on_delta is not None and getattr(llm, "streams_text", False):
+            call_kwargs["on_text"] = lambda text, n=step_no: on_delta(n, text)
         call_started = time.perf_counter()
-        response = llm.complete(system=system, messages=messages, tools=TOOLS)
+        response = llm.complete(system=system, messages=messages, tools=TOOLS, **call_kwargs)
         latency_ms = _ms_since(call_started)
         total_in += response.input_tokens
         total_out += response.output_tokens

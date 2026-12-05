@@ -1,5 +1,6 @@
 """Thin wrapper over the Anthropic Messages API with tool use."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -28,6 +29,9 @@ class LLM(Protocol):
 
 
 class AnthropicLLM:
+    # The loop passes on_text= only to models that set this, so scripted test models need no change.
+    streams_text = True
+
     def __init__(
         self,
         model: str | None = None,
@@ -43,14 +47,23 @@ class AnthropicLLM:
         system: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        on_text: Callable[[str], None] | None = None,
     ) -> LLMResponse:
-        raw = self._client.messages.create(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            system=system,
-            messages=messages,
-            tools=tools,
-        )
+        """One model call. With on_text, the response is streamed and each text delta is passed to it."""
+        params: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "system": system,
+            "messages": messages,
+            "tools": tools,
+        }
+        if on_text is None:
+            raw = self._client.messages.create(**params)
+        else:
+            with self._client.messages.stream(**params) as stream:
+                for text in stream.text_stream:
+                    on_text(text)
+                raw = stream.get_final_message()
         usage = raw.usage
         return LLMResponse(
             raw=raw,

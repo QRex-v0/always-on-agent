@@ -2,13 +2,15 @@
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import psycopg
 
-from agent import db, loop
+from agent import budget, config, db, loop
+from agent.budget import BudgetExceededError
 from agent.llm import LLM
 from agent.loop import StepInfo
 from agent.sandbox import Sandbox
@@ -16,6 +18,9 @@ from agent.sandbox import Sandbox
 log = logging.getLogger(__name__)
 
 POLL_INTERVAL_S = 30.0
+# Text deltas are batched into one notification per this many chars or seconds, whichever comes first.
+DELTA_FLUSH_CHARS = 200
+DELTA_FLUSH_S = 0.15
 
 # Either one sandbox shared by every conversation, or a factory that builds one per conversation ID.
 SandboxSource = Sandbox | Callable[[str], Sandbox]
@@ -23,18 +28,46 @@ SandboxSource = Sandbox | Callable[[str], Sandbox]
 
 class ActionLogObserver:
     """Records every model call in llm_calls, every tool call in action_log
-    (intent before, result after), and keeps the lease alive."""
+    (intent before, result after), keeps the lease alive, enforces the daily
+    budgets before each model call, and announces each change on PROGRESS_CHANNEL."""
 
     def __init__(self, conn: psycopg.Connection, event: dict[str, Any], lease_s: float) -> None:
         self._conn = conn
         self._event = event
         self._lease_s = lease_s
         self._action_ids: dict[str, int] = {}
+        self._delta_step = 0
+        self._delta_buf: list[str] = []
+        self._delta_chars = 0
+        self._delta_flushed_at = 0.0
+
+    def _notify(self, kind: str, **extra: Any) -> None:
+        _notify(self._conn, self._event, kind, **extra)
 
     def on_step(self, step_no: int) -> None:
         db.renew_lease(self._conn, self._event, self._lease_s)
+        budget.check_before_model_call(self._conn, self._event["conversation_id"])
+        self._notify("step", step=step_no)
+
+    def on_text_delta(self, step_no: int, text: str) -> None:
+        if step_no != self._delta_step:
+            self._delta_step, self._delta_buf, self._delta_chars = step_no, [], 0
+        self._delta_buf.append(text)
+        self._delta_chars += len(text)
+        now = time.monotonic()
+        if self._delta_chars >= DELTA_FLUSH_CHARS or now - self._delta_flushed_at >= DELTA_FLUSH_S:
+            self._flush_deltas(now)
+
+    def _flush_deltas(self, now: float) -> None:
+        text = "".join(self._delta_buf)
+        self._delta_buf, self._delta_chars, self._delta_flushed_at = [], 0, now
+        for i in range(0, len(text), db.MAX_NOTIFY_TEXT_CHARS):
+            self._notify("delta", step=self._delta_step, text=text[i : i + db.MAX_NOTIFY_TEXT_CHARS])
 
     def after_model_call(self, step: StepInfo) -> None:
+        # The full text is in the llm_calls row below, so unsent deltas can be dropped.
+        self._delta_buf, self._delta_chars = [], 0
+        text = "\n".join(step.model_output["text"]) or None
         db.log_llm_call(
             self._conn,
             event_id=self._event["id"],
@@ -46,7 +79,16 @@ class ActionLogObserver:
             cache_creation_input_tokens=step.cache_creation_input_tokens,
             cache_read_input_tokens=step.cache_read_input_tokens,
             latency_ms=step.latency_ms,
+            attempt=self._event["attempts"],
+            text=text,
+            cost_usd=budget.call_cost_usd(
+                step.input_tokens,
+                step.output_tokens,
+                step.cache_creation_input_tokens,
+                step.cache_read_input_tokens,
+            ),
         )
+        self._notify("model", step=step.step_no)
 
     def before_tool(self, step: StepInfo, tool_use_id: str, name: str, args: dict[str, Any]) -> None:
         db.renew_lease(self._conn, self._event, self._lease_s)
@@ -59,7 +101,9 @@ class ActionLogObserver:
             args=args,
             model_output=step.model_output,
             idem_key=f"{self._event['id']}:{step.step_no}:{tool_use_id}",
+            attempt=self._event["attempts"],
         )
+        self._notify("tool_start", step=step.step_no)
 
     def after_tool(self, step: StepInfo, result: dict[str, Any]) -> None:
         db.log_result(
@@ -70,6 +114,7 @@ class ActionLogObserver:
             exec_ms=result["exec_ms"],
             wall_ms=result["wall_ms"],
         )
+        self._notify("tool_end", step=step.step_no)
 
 
 def process_one(
@@ -94,6 +139,7 @@ def process_one(
     if event is None:
         return None
     log.info("event %s (conversation %s) claimed, attempt %s", event["id"], event["conversation_id"], event["attempts"])
+    _notify(conn, event, "claimed")
 
     turn_sandbox: Sandbox | None = None
     try:
@@ -101,6 +147,8 @@ def process_one(
         if hasattr(turn_sandbox, "ensure_running"):
             wake = turn_sandbox.ensure_running()
             db.record_wake(conn, event, wake.wake_ms, wake.kind)
+            db.set_sandbox_state(conn, event["conversation_id"], "awake")
+            _notify(conn, event, "wake")
             log.info("event %s sandbox %s in %s ms", event["id"], wake.kind, wake.wake_ms)
         history = db.load_history(conn, event["conversation_id"])
         result = loop.run(
@@ -112,20 +160,51 @@ def process_one(
             history=history,
             observer=ActionLogObserver(conn, event, lease_s),
         )
-        db.complete_event(conn, event, result.new_messages)
+        db.complete_event(conn, event, result.new_messages, stop_reason=result.stop_reason)
+        _notify(conn, event, "done")
+    except BudgetExceededError as exc:
+        # Retrying cannot help until the budget day rolls over, so fail now.
+        held = _fail_quietly(conn, event, str(exc), "budget")
+        log.warning("event %s stopped: %s", event["id"], exc)
+        if held:
+            _notify(conn, event, "failed")
+        return event
     except BaseException as exc:
         # BaseException too: on Ctrl-C, hand the event back now instead of waiting for the lease.
         error = f"{type(exc).__name__}: {exc}"
         status = _release_quietly(conn, event, error)
         log.error("event %s attempt %s failed (%s): %s", event["id"], event["attempts"], status, error)
+        if status in ("pending", "failed"):
+            _notify(conn, event, "retry" if status == "pending" else "failed")
         if not isinstance(exc, Exception):
             raise
         return event
     finally:
-        _hibernate_quietly(turn_sandbox, hibernate_mode, event["id"])
+        if _hibernate_quietly(turn_sandbox, hibernate_mode, event["id"]):
+            _quietly(db.set_sandbox_state, conn, event["conversation_id"], "asleep")
+            _quietly(_notify, conn, event, "sandbox")
 
     log.info("event %s done: %s steps, stop=%s", event["id"], result.steps, result.stop_reason)
     return event
+
+
+def _notify(conn: psycopg.Connection, event: dict[str, Any], kind: str, **extra: Any) -> None:
+    db.notify_progress(conn, event["conversation_id"], event["id"], kind, attempt=event["attempts"], **extra)
+
+
+def _quietly(fn: Callable[..., Any], *args: Any) -> None:
+    try:
+        fn(*args)
+    except psycopg.Error as exc:
+        log.error("%s failed: %s: %s", getattr(fn, "__name__", fn), type(exc).__name__, exc)
+
+
+def _fail_quietly(conn: psycopg.Connection, event: dict[str, Any], error: str, stop_reason: str) -> bool:
+    try:
+        return db.fail_event(conn, event, error, stop_reason)
+    except psycopg.Error as db_exc:
+        log.error("event %s: could not mark failed: %s", event["id"], type(db_exc).__name__)
+        return False
 
 
 def _sandbox_for(source: SandboxSource, conversation_id: str) -> Sandbox:
@@ -135,13 +214,16 @@ def _sandbox_for(source: SandboxSource, conversation_id: str) -> Sandbox:
     return source  # type: ignore[return-value]
 
 
-def _hibernate_quietly(sandbox: Sandbox | None, mode: str | None, event_id: int) -> None:
+def _hibernate_quietly(sandbox: Sandbox | None, mode: str | None, event_id: int) -> bool:
+    """Put the sandbox to sleep. Returns True if it is now asleep."""
     if sandbox is None or not hasattr(sandbox, "hibernate"):
-        return
+        return False
     try:
         sandbox.hibernate(mode)
     except Exception as exc:  # noqa: BLE001 - the turn's outcome is already recorded; a stuck container is not fatal
         log.error("event %s: sandbox hibernate failed: %s: %s", event_id, type(exc).__name__, exc)
+        return False
+    return (mode or config.SANDBOX_HIBERNATE) != "none"
 
 
 def _release_quietly(conn: psycopg.Connection, event: dict[str, Any], error: str) -> str:

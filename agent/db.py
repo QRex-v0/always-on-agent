@@ -1,5 +1,6 @@
 """PostgreSQL access: schema, event queue, conversation history, and the action log."""
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,10 @@ from agent import config
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 NOTIFY_CHANNEL = "new_event"
+# Every change to a turn (claimed, model call, tool start/end, done, ...) is announced here, for the web UI.
+PROGRESS_CHANNEL = "turn_progress"
+# pg_notify payloads are limited to 8000 bytes; text deltas are split to stay well under it.
+MAX_NOTIFY_TEXT_CHARS = 1500
 MAX_ATTEMPTS = 3
 DEFAULT_LEASE_S = 600.0
 MAX_ERROR_CHARS = 4000
@@ -42,7 +47,21 @@ def enqueue(conn: psycopg.Connection, conversation_id: str, payload: str) -> int
         ).fetchone()
         # NOTIFY is delivered only when this transaction commits.
         conn.execute(f"NOTIFY {NOTIFY_CHANNEL}")
+        notify_progress(conn, conversation_id, row["id"], "enqueued")
     return row["id"]
+
+
+def notify_progress(
+    conn: psycopg.Connection, conversation_id: str, event_id: int | None, kind: str, **extra: Any
+) -> None:
+    """Announce a change to a conversation on PROGRESS_CHANNEL.
+
+    Inside a transaction, the notification is delivered on commit; on an autocommit
+    connection, at once. Listeners re-read the database, so a lost notification only
+    delays an update; text deltas are the exception and are best-effort.
+    """
+    payload = json.dumps({"c": conversation_id, "e": event_id, "k": kind, **extra}, ensure_ascii=False)
+    conn.execute("SELECT pg_notify(%s, %s)", (PROGRESS_CHANNEL, payload))
 
 
 def claim_event(conn: psycopg.Connection, lease_s: float = DEFAULT_LEASE_S) -> dict[str, Any] | None:
@@ -126,7 +145,12 @@ def load_history(conn: psycopg.Connection, conversation_id: str) -> list[dict[st
     return [{"role": row["role"], "content": row["content"]} for row in rows]
 
 
-def complete_event(conn: psycopg.Connection, event: dict[str, Any], new_messages: list[dict[str, Any]]) -> None:
+def complete_event(
+    conn: psycopg.Connection,
+    event: dict[str, Any],
+    new_messages: list[dict[str, Any]],
+    stop_reason: str | None = None,
+) -> None:
     """Write the turn's messages and mark the event done, all in one transaction.
 
     The status check fences out a worker whose lease was taken over: its messages
@@ -135,10 +159,11 @@ def complete_event(conn: psycopg.Connection, event: dict[str, Any], new_messages
     with conn.transaction():
         cur = conn.execute(
             """
-            UPDATE events SET status = 'done', finished_at = now(), lease_until = NULL, error = NULL
+            UPDATE events SET status = 'done', finished_at = now(), lease_until = NULL, error = NULL,
+                              stop_reason = %s
              WHERE id = %s AND status = 'running' AND attempts = %s
             """,
-            (event["id"], event["attempts"]),
+            (stop_reason, event["id"], event["attempts"]),
         )
         if cur.rowcount != 1:
             raise LeaseLostError(f"event {event['id']} attempt {event['attempts']} no longer holds its lease")
@@ -154,6 +179,35 @@ def complete_event(conn: psycopg.Connection, event: dict[str, Any], new_messages
                     for i, msg in enumerate(new_messages)
                 ],
             )
+        conn.execute(
+            "UPDATE conversations SET last_activity_at = now() WHERE id = %s", (event["conversation_id"],)
+        )
+
+
+def fail_event(conn: psycopg.Connection, event: dict[str, Any], error: str, stop_reason: str) -> bool:
+    """Mark the event failed at once, without retries (for example, over budget).
+
+    Returns False if this worker no longer held the event.
+    """
+    with conn.transaction():
+        cur = conn.execute(
+            """
+            UPDATE events SET status = 'failed', finished_at = now(), lease_until = NULL,
+                              error = %s, stop_reason = %s
+             WHERE id = %s AND status = 'running' AND attempts = %s
+            """,
+            (error[:MAX_ERROR_CHARS], stop_reason, event["id"], event["attempts"]),
+        )
+        conn.execute(
+            "UPDATE conversations SET last_activity_at = now() WHERE id = %s", (event["conversation_id"],)
+        )
+    return cur.rowcount == 1
+
+
+def set_sandbox_state(conn: psycopg.Connection, conversation_id: str, state: str) -> None:
+    """Record whether a web conversation's sandbox is awake or asleep (no-op for CLI conversations)."""
+    with conn.transaction():
+        conn.execute("UPDATE conversations SET sandbox_state = %s WHERE id = %s", (state, conversation_id))
 
 
 def release_failed(conn: psycopg.Connection, event: dict[str, Any], error: str) -> str | None:
@@ -187,15 +241,16 @@ def log_intent(
     args: dict[str, Any],
     model_output: dict[str, Any],
     idem_key: str,
+    attempt: int | None = None,
 ) -> int:
     with conn.transaction():
         row = conn.execute(
             """
-            INSERT INTO action_log (event_id, step_no, kind, tool, args, model_output, status, idem_key)
-            VALUES (%s, %s, %s, %s, %s, %s, 'intent', %s)
+            INSERT INTO action_log (event_id, step_no, kind, tool, args, model_output, status, idem_key, attempt)
+            VALUES (%s, %s, %s, %s, %s, %s, 'intent', %s, %s)
             RETURNING id
             """,
-            (event_id, step_no, kind, tool, Jsonb(args), Jsonb(model_output), idem_key),
+            (event_id, step_no, kind, tool, Jsonb(args), Jsonb(model_output), idem_key, attempt),
         ).fetchone()
     return row["id"]
 
@@ -212,18 +267,23 @@ def log_llm_call(
     cache_creation_input_tokens: int,
     cache_read_input_tokens: int,
     latency_ms: int,
+    attempt: int | None = None,
+    text: str | None = None,
+    cost_usd: float | None = None,
 ) -> None:
     # Committed on its own, outside the turn's message transaction, so failed attempts still show their cost.
     with conn.transaction():
         conn.execute(
             """
             INSERT INTO llm_calls (event_id, step_no, model, stop_reason, input_tokens, output_tokens,
-                                   cache_creation_input_tokens, cache_read_input_tokens, latency_ms)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                   cache_creation_input_tokens, cache_read_input_tokens, latency_ms,
+                                   attempt, text, cost_usd)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 event_id, step_no, model, stop_reason, input_tokens, output_tokens,
                 cache_creation_input_tokens, cache_read_input_tokens, latency_ms,
+                attempt, text, cost_usd,
             ),
         )
 

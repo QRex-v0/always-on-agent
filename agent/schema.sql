@@ -66,3 +66,28 @@ CREATE TABLE IF NOT EXISTS llm_calls (
 );
 
 CREATE INDEX IF NOT EXISTS llm_calls_event_idx ON llm_calls (event_id);
+
+-- Web app conversations. CLI conversations (agent enqueue) have no row here.
+CREATE TABLE IF NOT EXISTS conversations (
+    id               TEXT PRIMARY KEY,
+    owner_email      TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sandbox_state    TEXT NOT NULL DEFAULT 'asleep' CHECK (sandbox_state IN ('awake', 'asleep'))
+);
+
+CREATE INDEX IF NOT EXISTS conversations_owner_idx ON conversations (owner_email, last_activity_at DESC);
+
+-- Columns added after the first release. ADD COLUMN IF NOT EXISTS keeps this file idempotent.
+-- attempt: the event attempt that wrote the row, so a view can show only the latest attempt.
+ALTER TABLE llm_calls ADD COLUMN IF NOT EXISTS attempt INT;
+ALTER TABLE llm_calls ADD COLUMN IF NOT EXISTS text TEXT;              -- the model's text output for this call
+ALTER TABLE llm_calls ADD COLUMN IF NOT EXISTS cost_usd NUMERIC(12, 6); -- priced when written
+ALTER TABLE action_log ADD COLUMN IF NOT EXISTS attempt INT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS stop_reason TEXT;          -- end_turn | max_steps | budget | ...
+
+-- Daily budget sums.
+CREATE INDEX IF NOT EXISTS llm_calls_created_idx ON llm_calls (created_at);
+-- A conversation's events, and per-user rate limits.
+CREATE INDEX IF NOT EXISTS events_conversation_idx ON events (conversation_id, id);

@@ -11,7 +11,12 @@
 import argparse
 import json
 import logging
+import logging.handlers
+import signal
+import subprocess
 import sys
+import time
+from pathlib import Path
 from typing import Any
 
 import anthropic
@@ -49,6 +54,10 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--once", action="store_true", help="Process one event, then exit.")
     mode.add_argument("--loop", action="store_true", help="Wait for events forever (LISTEN/NOTIFY).")
     p_worker.add_argument("--lease", type=float, default=db.DEFAULT_LEASE_S, help="Lease length in seconds.")
+    p_worker.add_argument(
+        "--concurrency", type=int, default=1, help="With --loop: run this many worker processes (default: 1)."
+    )
+    p_worker.add_argument("--log-file", type=Path, help="Also log to this file (rotated at 10 MB, 5 kept).")
     _add_agent_options(p_worker, default_sandbox="docker")
 
     p_show = sub.add_parser("show", help="Print a conversation's history and action log.")
@@ -137,7 +146,12 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     if not config.ANTHROPIC_API_KEY:
         print("ANTHROPIC_API_KEY is not set. Add it to .env.", file=sys.stderr)
         return 1
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    setup_logging(args.log_file)
+    if args.loop and args.concurrency > 1:
+        return _supervise_workers(args)
+    # launchd stops a job with SIGTERM. As KeyboardInterrupt it reaches process_one's
+    # handler, which hands the event back now instead of when its lease expires.
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
     sandbox: worker.SandboxSource
     if args.sandbox == "docker":
@@ -161,6 +175,60 @@ def _cmd_worker(args: argparse.Namespace) -> int:
             except KeyboardInterrupt:
                 return 130
     return 0
+
+
+def setup_logging(log_file: Path | None) -> None:
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.handlers.RotatingFileHandler(log_file, maxBytes=10_000_000, backupCount=5))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(process)d %(levelname)s %(message)s", handlers=handlers)
+
+
+def _raise_keyboard_interrupt(signum: int, frame: Any) -> None:
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+def _supervise_workers(args: argparse.Namespace) -> int:
+    """Run args.concurrency single worker processes. If one exits, stop the rest and exit 1,
+    so the service manager restarts the whole set."""
+    child = [sys.executable, "-m", "agent.cli", "worker", "--loop", "--sandbox", args.sandbox,
+             "--lease", str(args.lease), "--max-steps", str(args.max_steps)]
+    if args.hibernate:
+        child += ["--hibernate", args.hibernate]
+    if args.no_approval:
+        child.append("--no-approval")
+    if args.log_file:
+        child += ["--log-file", str(args.log_file)]
+    log = logging.getLogger("agent.supervisor")
+    procs = [subprocess.Popen(child) for _ in range(args.concurrency)]
+    log.info("started %s worker processes: %s", len(procs), [p.pid for p in procs])
+    stopping = False
+
+    def on_sigterm(signum: int, frame: Any) -> None:
+        nonlocal stopping
+        stopping = True
+        for p in procs:
+            if p.poll() is None:
+                p.send_signal(signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        while all(p.poll() is None for p in procs):
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        stopping = True  # Ctrl-C in a terminal already reached the children through the process group
+    crashed = not stopping
+    if crashed:
+        dead = [p.pid for p in procs if p.poll() is not None]
+        log.error("worker process(es) %s exited; stopping the others", dead)
+        on_sigterm(signal.SIGTERM, None)
+    for p in procs:
+        try:
+            p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    return 1 if crashed else 0
 
 
 def _cmd_show(args: argparse.Namespace) -> int:

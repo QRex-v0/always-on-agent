@@ -29,6 +29,22 @@ def _get_float(name: str, default: float) -> float:
         return default
 
 
+def _get_int(name: str, default: int) -> int:
+    value = _get_str(name)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def _get_list(name: str) -> tuple[str, ...]:
+    """A comma-separated list, lowercased, with empty items dropped."""
+    value = _get_str(name) or ""
+    return tuple(item.strip().lower() for item in value.split(",") if item.strip())
+
+
 ANTHROPIC_API_KEY: str | None = _get_str("ANTHROPIC_API_KEY")
 OPENAI_API_KEY: str | None = _get_str("OPENAI_API_KEY")
 OPENROUTER_API_KEY: str | None = _get_str("OPENROUTER_API_KEY")
@@ -41,3 +57,26 @@ SANDBOX_NETWORK: str = _get_str("SANDBOX_NETWORK") or "none"
 SANDBOX_HIBERNATE: str = _get_str("SANDBOX_HIBERNATE") or "stop"
 # The Firecracker daemon in the Lima VM (firecracker/setup.sh), forwarded to the Mac's loopback.
 FIRECRACKER_DAEMON: str = _get_str("FIRECRACKER_DAEMON") or "127.0.0.1:7781"
+
+# Cost caps, in USD per day. A day starts at 00:00 in BUDGET_TIMEZONE.
+# The global cap covers every model call; DAILY_BUDGET_USD is its older name.
+GLOBAL_DAILY_BUDGET_USD: float = _get_float("GLOBAL_DAILY_BUDGET_USD", DAILY_BUDGET_USD)
+USER_DAILY_BUDGET_USD: float = _get_float("USER_DAILY_BUDGET_USD", 1.0)
+BUDGET_TIMEZONE: str = _get_str("BUDGET_TIMEZONE") or "UTC"
+# Prices for AGENT_MODEL in USD per million tokens (defaults: Claude Sonnet 5.5 list prices, Dec 2026).
+PRICE_INPUT_PER_MTOK: float = _get_float("PRICE_INPUT_PER_MTOK", 2.0)
+PRICE_OUTPUT_PER_MTOK: float = _get_float("PRICE_OUTPUT_PER_MTOK", 10.0)
+PRICE_CACHE_WRITE_PER_MTOK: float = _get_float("PRICE_CACHE_WRITE_PER_MTOK", 2.5)
+PRICE_CACHE_READ_PER_MTOK: float = _get_float("PRICE_CACHE_READ_PER_MTOK", 0.10)
+
+# Web app. PUBLIC_HOSTNAME is the only place the public hostname lives.
+PUBLIC_HOSTNAME: str | None = _get_str("PUBLIC_HOSTNAME")
+WEB_HOST: str = _get_str("WEB_HOST") or "127.0.0.1"
+WEB_PORT: int = _get_int("WEB_PORT", 8787)
+# Cloudflare Access: the team domain (e.g. myteam.cloudflareaccess.com) and the application's AUD tag.
+CF_ACCESS_TEAM_DOMAIN: str | None = _get_str("CF_ACCESS_TEAM_DOMAIN")
+CF_ACCESS_AUD: str | None = _get_str("CF_ACCESS_AUD")
+ALLOWED_EMAILS: tuple[str, ...] = _get_list("ALLOWED_EMAILS")
+RATE_LIMIT_PER_MINUTE: int = _get_int("RATE_LIMIT_PER_MINUTE", 5)
+RATE_LIMIT_PER_HOUR: int = _get_int("RATE_LIMIT_PER_HOUR", 60)
+MAX_MESSAGE_CHARS: int = _get_int("MAX_MESSAGE_CHARS", 8000)
