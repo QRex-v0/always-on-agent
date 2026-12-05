@@ -314,8 +314,12 @@ class VM:
             return {"done": True, "state": "paused", "ms": _ms(start)}
         if mode != "snapshot":
             raise FcdError("ValueError", f"unknown hibernate mode {mode!r}")
-        if state == "running":
-            self._api("PATCH", "/vm", {"state": "Paused"})
+        if state == "paused":
+            self._api("PATCH", "/vm", {"state": "Resumed"})
+        # The disk must hold everything the memory snapshot's page cache does: a restore
+        # deletes the snapshot, and a later crash cold-boots from the disk alone.
+        self.guest({"op": "sync"}, timeout=60)
+        self._api("PATCH", "/vm", {"state": "Paused"})
         paused_ms = _ms(start)
         tmp_state = self.snap_state.with_name(self.snap_state.name + ".tmp")
         tmp_mem = self.snap_mem.with_name(self.snap_mem.name + ".tmp")
@@ -684,6 +688,9 @@ class Daemon:
             if op == "remove":
                 vm.remove()
                 return {}
+            if op == "crash":  # tests: kill Firecracker without a snapshot, like an OOM kill or a host crash
+                vm._kill()
+                return {"state": vm.state()}
             if op in ("exec", "read", "write"):
                 if vm.state() != "running":
                     raise FcdError("RuntimeError", f"sandbox {vm.slug} is not running ({vm.state()})")

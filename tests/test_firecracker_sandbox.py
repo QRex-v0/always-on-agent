@@ -196,6 +196,24 @@ def test_snapshot_keeps_processes_and_memory(make_vm):
     assert sandbox.stats()["snapshot_mem_bytes"] == 0  # the snapshot is consumed by the restore
 
 
+def test_writes_survive_a_crash_after_restore(make_vm):
+    """If Firecracker dies, the VM cold-boots from its disk: nothing written before that may be lost."""
+    sandbox = make_vm("crash")
+    sandbox.ensure_running()
+    sandbox.write_file("before.txt", "before")
+    assert sandbox.exec("echo by-shell > shell.txt").exit_code == 0
+    sandbox.hibernate("snapshot")
+    assert sandbox.ensure_running().kind == "restored"
+    sandbox.write_file("after.txt", "after")
+    assert sandbox.exec("echo again >> shell.txt").exit_code == 0
+
+    assert sandbox._call("crash", timeout=30)["state"] == "stopped"
+    assert sandbox.ensure_running().kind == "booted"
+    assert sandbox.read_file("before.txt") == "before"
+    assert sandbox.read_file("after.txt") == "after"
+    assert sandbox.read_file("shell.txt") == "by-shell\nagain\n"
+
+
 def test_restored_vm_runs_at_full_speed(make_vm):
     """A restored VM must not be stuck on slow 4 KiB file-backed pages (see UffdLoader in fcd.py)."""
     sandbox = make_vm("speed")

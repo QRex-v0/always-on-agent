@@ -103,6 +103,15 @@ CASES = [
         "assert 0 != 0",  # the 1.5 GiB allocation now succeeds
     ),
     Case(
+        "no-sync",
+        "every command and file write is flushed to the data disk",
+        GUEST,
+        "    os.sync()\n    duration_ms = round((time.perf_counter() - start) * 1000)",
+        "    duration_ms = round((time.perf_counter() - start) * 1000)",
+        "test_writes_survive_a_crash_after_restore",
+        "assert 'by-shell\\n' == 'by-shell\\nagain\\n'",
+    ),
+    Case(
         "file-backend",
         "restores copy memory into anonymous huge-page memory (uffd), not file-backed 4 KiB pages",
         DAEMON,

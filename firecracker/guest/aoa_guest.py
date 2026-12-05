@@ -100,6 +100,9 @@ def op_exec(req: dict) -> dict:
         timed_out = True
         kill_cgroup(cgroup)
         stdout, stderr = proc.communicate()
+    # Flush the guest page cache to the data disk, so the command's writes survive a crash of
+    # the VM (a host-side container writes the host's page cache; this is the equivalent).
+    os.sync()
     duration_ms = round((time.perf_counter() - start) * 1000)
     remove_empty_cgroups()
     return {
@@ -128,6 +131,7 @@ def op_write(req: dict) -> dict:
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, "w", encoding="utf-8") as f:
         f.write(req["content"])
+    os.sync()
     return {}
 
 
@@ -138,11 +142,16 @@ def op_set_time(req: dict) -> dict:
     return {"skew_ms": round((int(req["epoch_ns"]) - before) / 1e6)}
 
 
+def op_sync(req: dict) -> dict:
+    os.sync()
+    return {}
+
+
 def op_ping(req: dict) -> dict:
     return {"pong": True}
 
 
-OPS = {"exec": op_exec, "read": op_read, "write": op_write, "set_time": op_set_time, "ping": op_ping}
+OPS = {"exec": op_exec, "read": op_read, "write": op_write, "set_time": op_set_time, "sync": op_sync, "ping": op_ping}
 
 
 def handle(conn: socket.socket) -> None:
