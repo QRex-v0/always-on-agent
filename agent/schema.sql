@@ -84,6 +84,7 @@ CREATE INDEX IF NOT EXISTS conversations_owner_idx ON conversations (owner_email
 ALTER TABLE llm_calls ADD COLUMN IF NOT EXISTS attempt INT;
 ALTER TABLE llm_calls ADD COLUMN IF NOT EXISTS text TEXT;              -- the model's text output for this call
 ALTER TABLE llm_calls ADD COLUMN IF NOT EXISTS cost_usd NUMERIC(12, 6); -- priced when written
+ALTER TABLE llm_calls ADD COLUMN IF NOT EXISTS reserved BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE action_log ADD COLUMN IF NOT EXISTS attempt INT;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS stop_reason TEXT;          -- end_turn | max_steps | budget | ...
 

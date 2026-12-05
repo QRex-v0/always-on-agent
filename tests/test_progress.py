@@ -1,7 +1,6 @@
 """Budgets, progress notifications, and streamed text in the worker. FakeLLM only: no API calls."""
 
 import json
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -146,7 +145,7 @@ def test_worker_refuses_the_first_model_call_when_over_budget(conn, sandbox, tmp
 
 
 def test_worker_stops_mid_turn_when_the_budget_runs_out(conn, sandbox, tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "USER_DAILY_BUDGET_USD", 0.05)
+    monkeypatch.setattr(config, "USER_DAILY_BUDGET_USD", 0.15)
     monkeypatch.setattr(config, "PRICE_INPUT_PER_MTOK", 1000.0)  # 100 input tokens = $0.10
     add_conversation(conn, "a1", "alice@example.com")
     event_id = db.enqueue(conn, "a1", "loop forever")
@@ -174,11 +173,14 @@ def test_global_budget_applies_to_conversations_without_an_owner(conn, sandbox, 
     assert conn.execute("SELECT stop_reason FROM events WHERE id = %s", (event_id,)).fetchone()["stop_reason"] == "budget"
 
 
-def test_two_workers_cannot_admit_calls_against_the_same_remaining_budget(conn, tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "GLOBAL_DAILY_BUDGET_USD", 0.1)
+@pytest.mark.parametrize("cap,allowed", [(0.21, True), (0.15, False)])
+def test_concurrent_reservations(conn, tmp_path, monkeypatch, cap, allowed):
+    monkeypatch.setattr(config, "GLOBAL_DAILY_BUDGET_USD", cap)
     monkeypatch.setattr(config, "PRICE_INPUT_PER_MTOK", 1000.0)
-    db.enqueue(conn, "first-worker", "first")
-    second_id = db.enqueue(conn, "second-worker", "second")
+    for name in ("alice", "bob"):
+        add_conversation(conn, name, f"{name}@example.com")
+    db.enqueue(conn, "alice", "first")
+    second_id = db.enqueue(conn, "bob", "second")
     calling, release = Event(), Event()
 
     class HeldLLM(FakeLLM):
@@ -188,7 +190,7 @@ def test_two_workers_cannot_admit_calls_against_the_same_remaining_budget(conn, 
             return super().complete(system, messages, tools)
 
     first = HeldLLM([text_response("ok", input_tokens=100)])
-    second = FakeLLM([text_response("must not be called")])
+    second = FakeLLM([text_response("ok", input_tokens=100)])
 
     def process(model, workspace):
         with db.connect(config.TEST_DATABASE_URL) as worker_conn:
@@ -198,23 +200,33 @@ def test_two_workers_cannot_admit_calls_against_the_same_remaining_budget(conn, 
         one = workers.submit(process, first, tmp_path / "a")
         try:
             assert calling.wait(timeout=5)
-            two = workers.submit(process, second, tmp_path / "b")
-            deadline = time.monotonic() + 5
-            while not conn.execute(
-                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
-                "AND objid = %s AND NOT granted) AS waiting",
-                (budget._MODEL_BUDGET_LOCK,),
-            ).fetchone()["waiting"]:
-                assert not two.done() and time.monotonic() < deadline
-                time.sleep(0.025)
+            workers.submit(process, second, tmp_path / "b").result(timeout=5)
+            assert bool(second.calls) == allowed
+            assert budget.status(conn, None).global_spent <= cap
+            assert conn.execute("SELECT count(*) AS n FROM llm_calls WHERE reserved").fetchone()["n"] == 1
         finally:
             release.set()
         one.result(timeout=5)
-        two.result(timeout=5)
 
-    assert len(first.calls) == 1 and not second.calls
-    public_status = conn.execute("SELECT status, stop_reason FROM events WHERE id = %s", (second_id,)).fetchone()
-    assert public_status == {"status": "failed", "stop_reason": "budget"}
+    assert conn.execute("SELECT stop_reason FROM events WHERE id = %s", (second_id,)).fetchone()[
+        "stop_reason"
+    ] == ("end_turn" if allowed else "budget")
+    assert conn.execute("SELECT count(*) AS n FROM llm_calls WHERE reserved").fetchone()["n"] == 0
+
+
+def test_interrupted_stream_keeps_reservation(conn, sandbox, tmp_path):
+    class Interrupted(FakeLLM):
+        streams_text = True
+
+        def complete(self, system, messages, tools, on_text=None):
+            on_text("partial")
+            raise RuntimeError("stream interrupted")
+
+    event_id = db.enqueue(conn, "interrupted", "hello")
+    process_one(conn, sandbox, Interrupted([text_response("unused")]), runs_dir=tmp_path)
+    row = conn.execute("SELECT reserved, cost_usd FROM llm_calls WHERE event_id = %s", (event_id,)).fetchone()
+    assert row["reserved"] and row["cost_usd"] > 0
+    assert budget.status(conn, None).global_spent == float(row["cost_usd"])
 
 
 # Per-attempt rows, stored text, cost

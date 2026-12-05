@@ -81,4 +81,10 @@ Not production-verified:
 
 ## Blockers encountered
 
+### Review fix 1: Concurrent budget reservations
+
+The global lock now covers only a two-second-bounded database reservation transaction. Anthropic's input estimate is padded by 25% plus 256 tokens, priced at the highest configured input rate, and combined with the maximum output charge. The worker settles successful calls against actual usage and retains the reservation on interruption. SDK retries are disabled for the default worker client so one reservation does not cover multiple automatic requests. The provider count is an estimate, not a contractual billing bound; configured prices must match the deployed model.
+
+Tests cover overlapping calls by different users, rejection while another reservation is outstanding, and interrupted streams remaining charged.
+
 - The Droid session paused on upstream Anthropic linked billing, not the web app budget. Continued without a paid model request by using a deterministic model double and the real Docker sandbox.

@@ -1,6 +1,7 @@
 """Event worker: one event = one agent turn, with all state in PostgreSQL."""
 
 import logging
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -44,12 +45,19 @@ class ActionLogObserver:
     def _notify(self, kind: str, **extra: Any) -> None:
         _notify(self._conn, self._event, kind, **extra)
 
-    def model_call_scope(self):
-        return budget.model_budget_lock(self._conn)
-
-    def on_step(self, step_no: int) -> None:
+    def reserve_model_call(self, step_no, llm, system, messages, tools) -> None:
         db.renew_lease(self._conn, self._event, self._lease_s)
         budget.check_before_model_call(self._conn, self._event["conversation_id"])
+        if bound := getattr(llm, "token_bound", None):
+            inputs, outputs = bound(system, messages, tools)
+        else:
+            inputs, outputs = len(json.dumps([system, messages, tools]).encode()) + 256, 4096
+        self._reservation = budget.reserve_call(
+            self._conn, self._event, step_no, getattr(llm, "model", config.AGENT_MODEL),
+            inputs, outputs, self._lease_s,
+        )
+
+    def on_step(self, step_no: int) -> None:
         self._notify("step", step=step_no)
 
     def on_text_delta(self, step_no: int, text: str) -> None:
@@ -71,25 +79,18 @@ class ActionLogObserver:
         # The full text is in the llm_calls row below, so unsent deltas can be dropped.
         self._delta_buf, self._delta_chars = [], 0
         text = "\n".join(step.model_output["text"]) or None
-        db.log_llm_call(
-            self._conn,
-            event_id=self._event["id"],
-            step_no=step.step_no,
-            model=step.model,
-            stop_reason=step.model_output["stop_reason"],
-            input_tokens=step.input_tokens,
-            output_tokens=step.output_tokens,
-            cache_creation_input_tokens=step.cache_creation_input_tokens,
-            cache_read_input_tokens=step.cache_read_input_tokens,
-            latency_ms=step.latency_ms,
-            attempt=self._event["attempts"],
-            text=text,
-            cost_usd=budget.call_cost_usd(
+        self._conn.execute(
+            """UPDATE llm_calls SET model = %s, stop_reason = %s, input_tokens = %s,
+               output_tokens = %s, cache_creation_input_tokens = %s, cache_read_input_tokens = %s,
+               latency_ms = %s, text = %s, cost_usd = %s, reserved = false WHERE id = %s""",
+            (step.model, step.model_output["stop_reason"], step.input_tokens, step.output_tokens,
+             step.cache_creation_input_tokens, step.cache_read_input_tokens, step.latency_ms,
+             text, budget.call_cost_usd(
                 step.input_tokens,
                 step.output_tokens,
                 step.cache_creation_input_tokens,
                 step.cache_read_input_tokens,
-            ),
+             ), self._reservation),
         )
         self._notify("model", step=step.step_no)
 

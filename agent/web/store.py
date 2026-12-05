@@ -38,7 +38,7 @@ def make_title(message: str) -> str:
 _CONVERSATION_COLUMNS = """
     v.id, v.title, v.created_at, v.last_activity_at, v.sandbox_state,
     (SELECT count(*) FROM llm_calls c JOIN events e ON e.id = c.event_id
-      WHERE e.conversation_id = v.id AND c.attempt = e.attempts) AS steps,
+      WHERE e.conversation_id = v.id AND c.attempt = e.attempts AND NOT c.reserved) AS steps,
     (SELECT e.status FROM events e WHERE e.conversation_id = v.id ORDER BY e.id DESC LIMIT 1) AS last_status
 """
 
@@ -108,7 +108,7 @@ def _latest_attempt_rows(conn: psycopg.Connection, event_ids: list[int]):
     actions: dict[int, list[dict[str, Any]]] = {}
     for row in conn.execute(
         "SELECT c.* FROM llm_calls c JOIN events e ON e.id = c.event_id "
-        "WHERE c.event_id = ANY(%s) AND c.attempt = e.attempts ORDER BY c.id",
+        "WHERE c.event_id = ANY(%s) AND c.attempt = e.attempts AND NOT c.reserved ORDER BY c.id",
         (event_ids,),
     ):
         calls.setdefault(row["event_id"], []).append(row)

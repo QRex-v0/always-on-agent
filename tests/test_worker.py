@@ -409,7 +409,9 @@ def test_failed_turn_still_records_its_model_calls(conn, sandbox, tmp_path):
     assert [(c["event_id"], c["step_no"], c["input_tokens"]) for c in calls] == [
         (event_id, 1, 40),
         (event_id, 2, 60),
+        (event_id, 3, None),
     ]
+    assert calls[-1]["reserved"] and calls[-1]["cost_usd"] > 0
     assert db.conversation_token_totals(conn, "t1")["input_tokens"] == 100
 
 

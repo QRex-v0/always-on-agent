@@ -4,10 +4,9 @@ The worker checks them before every model call; the web server checks them befor
 enqueueing a message and shows what is left.
 """
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_CEILING
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -15,19 +14,7 @@ import psycopg
 
 from agent import config
 
-# Session lock so streamed notifications and the usage row still commit independently.
 _MODEL_BUDGET_LOCK = 0x616F6102
-
-
-@contextmanager
-def model_budget_lock(conn: psycopg.Connection) -> Iterator[None]:
-    """Serialize admission through the usage write, not the whole sandbox turn."""
-    conn.execute("SELECT pg_advisory_lock(%s)", (_MODEL_BUDGET_LOCK,))
-    try:
-        yield
-    finally:
-        if not conn.closed:
-            conn.execute("SELECT pg_advisory_unlock(%s)", (_MODEL_BUDGET_LOCK,))
 
 
 class BudgetExceededError(RuntimeError):
@@ -179,6 +166,37 @@ def check_before_model_call(conn: psycopg.Connection, conversation_id: str) -> N
     message = status(conn, conversation_owner(conn, conversation_id)).exceeded_message()
     if message:
         raise BudgetExceededError(message)
+
+
+def reserve_call(conn, event, step_no, model, input_tokens, output_tokens, lease_s) -> int:
+    from agent import db
+
+    p = Prices.from_config()
+    charge = ((input_tokens * Decimal(str(max(p.input, p.cache_read, p.cache_write)))
+               + output_tokens * Decimal(str(p.output))) / 1_000_000).quantize(
+                   Decimal("0.000001"), rounding=ROUND_CEILING)
+    with conn.transaction():
+        conn.execute("SET LOCAL lock_timeout = '2s'")
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (_MODEL_BUDGET_LOCK,))
+        db.renew_lease(conn, event, lease_s)
+        owner = conversation_owner(conn, event["conversation_id"])
+        current = status(conn, owner)
+        if message := current.exceeded_message():
+            raise BudgetExceededError(message)
+        for name, cap, spent in (
+            ("shared", current.global_budget, current.global_spent),
+            ("personal", current.user_budget, current.user_spent),
+        ):
+            if (name == "shared" or owner) and charge + Decimal(str(spent)) > Decimal(str(cap)):
+                raise BudgetExceededError(
+                    f"Not enough {name} daily budget for the next model call "
+                    f"(requires up to ${charge:.6f}). It resets {_reset_phrase(current.resets_at)}."
+                )
+        return conn.execute(
+            """INSERT INTO llm_calls (event_id, attempt, step_no, model, cost_usd, reserved)
+               VALUES (%s, %s, %s, %s, %s, true) RETURNING id""",
+            (event["id"], event["attempts"], step_no, model, charge),
+        ).fetchone()["id"]
 
 
 def _reset_phrase(resets_at: datetime, now: datetime | None = None) -> str:

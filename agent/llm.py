@@ -40,7 +40,14 @@ class AnthropicLLM:
     ) -> None:
         self.model = model or config.AGENT_MODEL
         self.max_tokens = max_tokens
-        self._client = client or anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
+        self._client = client or anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY, max_retries=0)
+
+    def token_bound(self, system, messages, tools) -> tuple[int, int]:
+        estimate = self._client.messages.count_tokens(
+            model=self.model, system=system, messages=messages, tools=tools,
+        ).input_tokens
+        # The count endpoint is an estimate. Pad for provider-added tokens and drift.
+        return (estimate * 5 + 3) // 4 + 256, self.max_tokens
 
     def complete(
         self,

@@ -3,7 +3,6 @@
 import json
 import time
 import uuid
-from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -157,37 +156,37 @@ def run(
         on_delta = getattr(observer, "on_text_delta", None)
         if on_delta is not None and getattr(llm, "streams_text", False):
             call_kwargs["on_text"] = lambda text, n=step_no: on_delta(n, text)
-        scope = getattr(observer, "model_call_scope", nullcontext)
-        with scope():
-            if observer:
-                observer.on_step(step_no)
-            call_started = time.perf_counter()
-            response = llm.complete(system=system, messages=messages, tools=TOOLS, **call_kwargs)
-            latency_ms = _ms_since(call_started)
-            total_in += response.input_tokens
-            total_out += response.output_tokens
+        if reserve := getattr(observer, "reserve_model_call", None):
+            reserve(step_no, llm, system, messages, TOOLS)
+        if observer:
+            observer.on_step(step_no)
+        call_started = time.perf_counter()
+        response = llm.complete(system=system, messages=messages, tools=TOOLS, **call_kwargs)
+        latency_ms = _ms_since(call_started)
+        total_in += response.input_tokens
+        total_out += response.output_tokens
 
-            content = response.raw.content
-            texts = [block.text for block in content if block.type == "text"]
-            tool_calls = [block for block in content if block.type == "tool_use"]
-            messages.append({"role": "assistant", "content": [_block_to_param(b) for b in content]})
+        content = response.raw.content
+        texts = [block.text for block in content if block.type == "text"]
+        tool_calls = [block for block in content if block.type == "tool_use"]
+        messages.append({"role": "assistant", "content": [_block_to_param(b) for b in content]})
 
-            step = StepInfo(
-                step_no=step_no,
-                model=response.raw.model,
-                model_output={
-                    "stop_reason": response.raw.stop_reason,
-                    "text": texts,
-                    "tool_calls": [{"id": call.id, "name": call.name, "input": call.input} for call in tool_calls],
-                },
-                input_tokens=response.input_tokens,
-                output_tokens=response.output_tokens,
-                cache_creation_input_tokens=response.cache_creation_input_tokens,
-                cache_read_input_tokens=response.cache_read_input_tokens,
-                latency_ms=latency_ms,
-            )
-            if observer:
-                observer.after_model_call(step)
+        step = StepInfo(
+            step_no=step_no,
+            model=response.raw.model,
+            model_output={
+                "stop_reason": response.raw.stop_reason,
+                "text": texts,
+                "tool_calls": [{"id": call.id, "name": call.name, "input": call.input} for call in tool_calls],
+            },
+            input_tokens=response.input_tokens,
+            output_tokens=response.output_tokens,
+            cache_creation_input_tokens=response.cache_creation_input_tokens,
+            cache_read_input_tokens=response.cache_read_input_tokens,
+            latency_ms=latency_ms,
+        )
+        if observer:
+            observer.after_model_call(step)
         tool_results = []
         for call in tool_calls:
             if observer:

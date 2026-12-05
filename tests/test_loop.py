@@ -58,6 +58,13 @@ class FakeLLM:
         self.calls: list[list[dict[str, Any]]] = []
         self.systems: list[str] = []
 
+    def token_bound(self, system, messages, tools):
+        response = self._responses[0] if self._responses else None
+        if response is None:
+            return 100, 100
+        return (response.input_tokens + response.cache_creation_input_tokens + response.cache_read_input_tokens,
+                response.output_tokens)
+
     def complete(self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse:
         self.calls.append(copy.deepcopy(messages))
         self.systems.append(system)
