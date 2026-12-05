@@ -196,6 +196,23 @@ def test_snapshot_keeps_processes_and_memory(make_vm):
     assert sandbox.stats()["snapshot_mem_bytes"] == 0  # the snapshot is consumed by the restore
 
 
+def test_restored_vm_runs_at_full_speed(make_vm):
+    """A restored VM must not be stuck on slow 4 KiB file-backed pages (see UffdLoader in fcd.py)."""
+    sandbox = make_vm("speed")
+    sandbox.ensure_running()
+    sandbox.hibernate("snapshot")
+    assert sandbox.ensure_running().kind == "restored"
+    out = sandbox.exec(
+        "python3 -c 'import subprocess, time\n"
+        "t = time.perf_counter()\n"
+        "for _ in range(20): subprocess.run([\"true\"])\n"
+        "print((time.perf_counter() - t) / 20 * 1000)'"
+    )
+    spawn_ms = float(out.stdout)
+    # About 1 ms with the uffd loader and huge pages, about 9 ms with the File backend.
+    assert spawn_ms < 4, f"process spawn takes {spawn_ms:.1f} ms after restore"
+
+
 def test_lifecycle_wake_kinds(make_vm):
     sandbox = make_vm("life")
     assert sandbox.status() is None

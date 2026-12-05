@@ -11,17 +11,22 @@ Python standard library only; Ubuntu's python3 is enough.
 """
 
 import argparse
+import ctypes
+import errno
+import fcntl
 import hashlib
 import hmac
 import http.client
 import json
 import logging
+import mmap
 import os
 import re
 import shutil
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import threading
 import time
@@ -42,6 +47,9 @@ DATA_DISK_BYTES = 4 * 1024**3
 GUEST_CID = 3
 GUEST_PORT = 52
 BOOT_ARGS = "console=ttyS0 reboot=k panic=1 pci=off quiet root=/dev/vda ro rootwait init=/sbin/aoa-init"
+# How snapshots are loaded: "uffd" (eager copy into anonymous memory, see UffdLoader) or "file"
+# (Firecracker maps the snapshot file; pages load lazily on first touch).
+MEM_BACKEND = os.environ.get("AOA_FC_MEM_BACKEND", "uffd")
 _SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}")
 
 log = logging.getLogger("fcd")
@@ -75,6 +83,160 @@ def _allocated_bytes(path: Path) -> int:
         return 0
 
 
+# userfaultfd ioctls and syscalls (aarch64 and x86_64 share these numbers for the ioctls).
+_UFFDIO_COPY = 0xC028AA03  # _IOWR(0xAA, 0x03, struct uffdio_copy), 40 bytes
+_UFFDIO_UNREGISTER = 0x8010AA01  # _IOR(0xAA, 0x01, struct uffdio_range), 16 bytes
+_MADV_COLLAPSE = 25
+_SYS_PIDFD_OPEN = {"aarch64": 434, "x86_64": 434}
+_SYS_PROCESS_MADVISE = {"aarch64": 440, "x86_64": 440}
+_HUGE = 2 * 1024**2
+_COPY_CHUNK = 8 * 1024**2
+
+
+class UffdLoader:
+    """Load a memory snapshot eagerly through userfaultfd, then give the memory back to the kernel.
+
+    With the File backend, Firecracker maps the snapshot file privately, so guest
+    memory stays file-backed 4 KiB pages forever. Under nested virtualization each
+    4 KiB stage-2 mapping is expensive: a restored VM ran ~30x slower at process
+    creation than a cold-booted one. With the Uffd backend, guest memory is
+    anonymous. This loader copies every non-hole extent of the snapshot into it,
+    unregisters the ranges (later faults are ordinary anonymous faults, which
+    transparent huge pages can serve), and collapses the copied ranges into huge
+    pages with process_madvise(MADV_COLLAPSE).
+    """
+
+    def __init__(self, sock_path: Path, mem_file: Path) -> None:
+        self.sock_path = sock_path
+        self.mem_file = mem_file
+        self.stats: dict[str, int] = {}
+        self.error: BaseException | None = None
+        sock_path.unlink(missing_ok=True)
+        self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._listener.bind(str(sock_path))
+        self._listener.listen(1)
+        self._listener.settimeout(30)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def join(self, timeout: float) -> None:
+        self._thread.join(timeout)
+        if self._thread.is_alive():
+            raise FcdError("TimeoutError", "uffd loader did not finish")
+        if self.error is not None:
+            raise FcdError("RuntimeError", f"uffd loader failed: {self.error}")
+
+    def _run(self) -> None:
+        try:
+            self._load()
+        except BaseException as exc:  # noqa: BLE001 - reported through join()
+            self.error = exc
+            log.exception("uffd loader failed")
+        finally:
+            self._listener.close()
+            self.sock_path.unlink(missing_ok=True)
+
+    def _load(self) -> None:
+        conn, _ = self._listener.accept()
+        with conn:
+            conn.settimeout(30)
+            msg, fds, _, _ = socket.recv_fds(conn, 1 << 16, 1)
+            pid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        if not fds:
+            raise RuntimeError("Firecracker sent no userfaultfd")
+        uffd = fds[0]
+        regions = json.loads(msg)
+        t = time.perf_counter()
+        copied = 0
+        extents: list[tuple[int, int]] = []
+        with open(self.mem_file, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            mm = mmap.mmap(f.fileno(), size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            anchor = ctypes.c_char.from_buffer(mm)
+            try:
+                base = ctypes.addressof(anchor)
+                for region in regions:
+                    for start, end in _data_extents(f.fileno(), region["offset"], region["offset"] + region["size"]):
+                        dst = region["base_host_virt_addr"] + (start - region["offset"])
+                        copied += _uffd_copy(uffd, dst, base + start, end - start)
+                        extents.append((dst, end - start))
+            finally:
+                del anchor
+                mm.close()
+        self.stats["copy_ms"] = _ms(t)
+        self.stats["copied_mb"] = round(copied / 1024**2)
+        for region in regions:
+            fcntl.ioctl(uffd, _UFFDIO_UNREGISTER, struct.pack("QQ", region["base_host_virt_addr"], region["size"]))
+        os.close(uffd)
+        t = time.perf_counter()
+        self.stats["collapsed_mb"] = _collapse(pid, extents)
+        self.stats["collapse_ms"] = _ms(t)
+
+
+def _drop_ambient_caps() -> None:
+    # The daemon has CAP_SYS_NICE (for process_madvise); Firecracker doesn't need it.
+    PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL = 47, 4
+    ctypes.CDLL(None).prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)
+
+
+def _data_extents(fd: int, start: int, end: int):
+    """(start, end) file ranges in [start, end) that hold data, skipping holes."""
+    pos = start
+    while pos < end:
+        try:
+            data = os.lseek(fd, pos, os.SEEK_DATA)
+        except OSError:  # ENXIO: only holes from here on
+            return
+        if data >= end:
+            return
+        hole = min(os.lseek(fd, data, os.SEEK_HOLE), end)
+        yield data, hole
+        pos = hole
+
+
+def _uffd_copy(uffd: int, dst: int, src: int, length: int) -> int:
+    done = 0
+    while done < length:
+        n = min(_COPY_CHUNK, length - done)
+        buf = bytearray(struct.pack("QQQQq", dst + done, src + done, n, 0, 0))
+        try:
+            fcntl.ioctl(uffd, _UFFDIO_COPY, buf)
+        except OSError as exc:
+            copied = struct.unpack_from("q", buf, 32)[0]
+            if exc.errno == errno.EAGAIN and copied > 0:
+                done += copied
+                continue
+            if exc.errno == errno.EEXIST:  # already populated by a racing fault: skip one page
+                done += max(copied, 0) + 4096
+                continue
+            raise
+        done += n
+    return length
+
+
+def _collapse(pid: int, extents: list[tuple[int, int]]) -> int:
+    """Collapse the copied ranges (2 MiB aligned) into huge pages. Best effort; returns MiB collapsed."""
+    arch = os.uname().machine
+    libc = ctypes.CDLL(None, use_errno=True)
+    pidfd = libc.syscall(_SYS_PIDFD_OPEN[arch], pid, 0)
+    if pidfd < 0:
+        return 0
+    try:
+        total = 0
+        for addr, length in extents:
+            start = (addr + _HUGE - 1) & ~(_HUGE - 1)
+            end = (addr + length) & ~(_HUGE - 1)
+            if end <= start:
+                continue
+            iov = (ctypes.c_uint64 * 2)(start, end - start)
+            if libc.syscall(_SYS_PROCESS_MADVISE[arch], pidfd, iov, 1, _MADV_COLLAPSE, 0) >= 0:
+                total += end - start
+            else:
+                log.info("MADV_COLLAPSE %#x+%#x: errno %s", start, end - start, ctypes.get_errno())
+        return total // 1024**2
+    finally:
+        os.close(pidfd)
+
 class VM:
     def __init__(self, slug: str, directory: Path | None = None) -> None:
         if not _SLUG.fullmatch(slug) or slug in (".", ".."):
@@ -90,6 +252,7 @@ class VM:
         self.rootfs_file = self.dir / "rootfs"  # which rootfs image this VM was created with
         self.log_file = self.dir / "firecracker.log"
         self._proc: subprocess.Popen | None = None
+        self.mem_backend: str | None = None  # per-request override of MEM_BACKEND (benchmarks)
 
     # ---- state -------------------------------------------------------------
 
@@ -118,7 +281,7 @@ class VM:
 
     # ---- lifecycle ---------------------------------------------------------
 
-    def ensure_running(self) -> dict:
+    def ensure_running(self, cold: bool = False) -> dict:
         start = time.perf_counter()
         state = self.state()
         phases: dict[str, int] = {}
@@ -134,7 +297,7 @@ class VM:
             self._boot(phases)
             kind = "booted"
         elif state is None:
-            self._create(phases)
+            self._create(phases, cold)
             kind = "created"
         else:
             raise FcdError("RuntimeError", f"VM {self.slug} is in state {state}")
@@ -210,10 +373,10 @@ class VM:
 
     # ---- internals -----------------------------------------------------------
 
-    def _create(self, phases: dict) -> None:
-        """New VM: clone the booted template snapshot if there is one, else cold-boot."""
+    def _create(self, phases: dict, cold: bool) -> None:
+        """New VM: clone the booted template snapshot if there is one (and not `cold`), else cold-boot."""
         template = Template.current()
-        if template.ready():
+        if template.ready() and not cold:
             t = time.perf_counter()
             self.dir.mkdir(parents=True, exist_ok=True)
             tmp = self.data.with_name(self.data.name + ".tmp")
@@ -277,6 +440,7 @@ class VM:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,  # survives a daemon restart (the unit uses KillMode=process)
                 env={"PATH": "/usr/bin:/bin"},
+                preexec_fn=_drop_ambient_caps,
             )
         self.pid_file.write_text(str(self._proc.pid))
 
@@ -306,17 +470,24 @@ class VM:
         self._wait_api(5)
         phases["spawn_ms"] = _ms(t)
         t = time.perf_counter()
+        backend = self.mem_backend or MEM_BACKEND
+        loader = None
+        if backend == "uffd":
+            loader = UffdLoader(self.dir / "uffd.sock", mem_file)
+            mem = {"backend_type": "Uffd", "backend_path": str(loader.sock_path)}
+        else:
+            mem = {"backend_type": "File", "backend_path": str(mem_file)}
         self._api(
             "PUT",
             "/snapshot/load",
-            {
-                "snapshot_path": str(state_file),
-                "mem_backend": {"backend_type": "File", "backend_path": str(mem_file)},
-                "resume_vm": True,
-            },
+            {"snapshot_path": str(state_file), "mem_backend": mem, "resume_vm": True},
             timeout=60,
         )
+        if loader is not None:
+            loader.join(60)
+            phases.update(loader.stats)
         phases["load_ms"] = _ms(t)
+        phases["mem_backend"] = backend
         if consume:
             # The memory file stays mapped by Firecracker, so unlinking is safe. Deleting the
             # snapshot now means a later crash cold-boots from the disk instead of restoring
@@ -497,7 +668,11 @@ class Daemon:
         vm, lock = self._vm(req["conversation"])
         with lock:
             if op == "ensure_running":
-                return vm.ensure_running()
+                vm.mem_backend = req.get("mem_backend")
+                try:
+                    return vm.ensure_running(cold=bool(req.get("cold")))
+                finally:
+                    vm.mem_backend = None
             if op == "hibernate":
                 return vm.hibernate(req["mode"])
             if op == "status":

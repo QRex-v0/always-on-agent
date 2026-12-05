@@ -69,6 +69,12 @@ After=network.target
 [Service]
 User=$RUN_AS
 SupplementaryGroups=kvm
+# process_madvise(MADV_COLLAPSE) on Firecracker's memory needs CAP_SYS_NICE.
+AmbientCapabilities=CAP_SYS_NICE
+# Nested virtualization makes every 4 KiB stage-2 mapping expensive; transparent huge
+# pages for the VMs' anonymous memory make guest memory as fast as Docker's.
+# Firecracker needs /dev/userfaultfd for snapshot restores (UffdLoader in fcd.py).
+ExecStartPre=+/bin/sh -c 'echo always > /sys/kernel/mm/transparent_hugepage/enabled; echo defer > /sys/kernel/mm/transparent_hugepage/defrag; chgrp kvm /dev/userfaultfd; chmod 660 /dev/userfaultfd'
 ExecStart=/usr/bin/python3 $OPT/fcd.py
 # microVMs keep running across a daemon restart; the daemon finds them again by pid file.
 KillMode=process

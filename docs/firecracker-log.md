@@ -53,3 +53,23 @@ Results and failures:
 - Bug: the rootfs hash was taken over the exported tar, whose bytes change on every `docker export`, so each `setup.sh` run built a new 1 GiB rootfs and template. Now keyed by image digest + guest files; old images are deleted unless a VM was created with them. Template key now covers the whole VM config (so a config change gets a new template).
 - Monitor watch items picked up: added the `sleep 31 | cat` pipe case to the timeout test (Stage 1 bug), and a client-side test that requests carry only `cmd`/`path`/`content` (no environment).
 - Mistake: the first milestone commit (`45f651d`) used `git add -A docs` and picked up the monitor agent's `docs/droid-observations.md` and `docs/firecracker-review.md`. They are now tracked. Left them as they are (no history rewrite); from now on I stage files by explicit path only.
+## Phase 5: break-it checks (00:30–00:45, ~15 min)
+
+- `scripts/fc_break_it.py`: for each protection, patches it out, redeploys, runs the guarding test, expects a failure with a specific message, restores the source and redeploys. First run: 5/8 matched. The 3 mismatches were real failures with a different symptom than I predicted:
+  - `timeout-killpg`: with `killpg` instead of `cgroup.kill`, the `setsid` sleep keeps the output pipe open, so the exec hangs until the client gives up (`FirecrackerError: timed out`) rather than leaving a visible survivor. Still a failure, for a worse reason (a hung turn).
+  - `env-inherited`: pytest truncates the list diff; expectation adjusted.
+  - `more-memory`: with 2 GiB the test fails on MemTotal or on the 1.5 GiB allocation succeeding, depending on speed (see Phase 6).
+- Tap device for the network case is created and deleted inside the Lima VM by the script (`ip tuntap`), so the patched config can boot.
+
+## Phase 6: nested-virtualization memory performance (00:45–01:20, ~35 min)
+
+- Found while checking the memory test: touching 256 MiB in the guest took **27.8 s**. Measured page touches: 120 µs per 4 KiB page on first touch, and even the *second* touch of the same 32 MiB took 306–490 ms (Docker: 0.11 ms). Same in a cold-booted VM, a restored VM, and a clone, so not a snapshot problem. In the Lima VM itself (one level of virtualization) it is 0.7 µs/page.
+- Cause: under nested virtualization every 4 KiB stage-2 mapping of guest memory is expensive, and TLB misses on many 4 KiB pages keep paying for it.
+- Fix 1: `transparent_hugepage=always` in the Lima VM (set by the `aoa-fcd` unit's `ExecStartPre`). Cold-booted VM: first touch 1.3 µs/page, second touch 0.13 ms (Docker parity), process spawn 0.30 ms (was 8.2 ms; Docker 0.17 ms), cold boot to ready **~340 ms** (was ~2.7–3.4 s; it was Python starting slowly, not the kernel).
+- But a VM restored with the **File** backend stayed slow (spawn 8.7 ms, first touch 170 µs/page): Firecracker maps the snapshot file privately, so guest memory is file-backed 4 KiB pages and THP never applies.
+- Fix 2: **userfaultfd restore** (`UffdLoader` in fcd.py, Firecracker `mem_backend: Uffd`). Guest memory is anonymous; the loader copies every non-hole extent of the snapshot (~70 MB) with `UFFDIO_COPY`, unregisters the ranges (later faults are normal anonymous faults, which THP serves), and collapses copied 2 MiB-aligned ranges with `process_madvise(MADV_COLLAPSE)`. Result after restore: spawn 0.8–1.3 ms, first touch 3.5 µs/page, second touch 0.14 ms. Restore to ready **~120 ms** (was ~470 ms with File + THP).
+- `MADV_COLLAPSE` first failed with EPERM: `process_madvise` needs CAP_SYS_NICE. Gave the daemon `AmbientCapabilities=CAP_SYS_NICE` and drop ambient caps in Firecracker's `preexec_fn` (verified: Firecracker's CapEff/CapAmb are 0).
+- `/dev/userfaultfd` is root-only by default; the unit sets it to group `kvm`, mode 660.
+- New test `test_restored_vm_runs_at_full_speed` (spawn < 4 ms after restore) and break-it case `file-backend` (fails with "process spawn takes 9.9 ms after restore").
+- Also fixed: the guest had no `/dev/fd`, `/dev/stdin` (`python3 /dev/stdin` failed); init now creates them and mounts devpts.
+- Break-it: **9/9** protections guarded by a failing test.
