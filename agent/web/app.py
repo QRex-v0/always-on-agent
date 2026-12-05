@@ -217,6 +217,7 @@ def create_app(
                 return [_sse("resync", {})]
             if kind == "delta":
                 out.append(_sse("delta", {"conversation_id": note["c"], "event_id": note["e"],
+                                          "attempt": note["attempt"],
                                           "step": note.get("step"), "text": note.get("text", "")}))
                 continue
             if note.get("e") is not None:

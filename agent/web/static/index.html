@@ -1,1 +1,89 @@
-<!doctype html><title>placeholder</title>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <title>Always-on Agent</title>
+  <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="12" r="3" fill="currentColor"/><g stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></g></svg></span>
+      <strong id="brand-name">Oriens Labs</strong>
+      <span class="product" id="product-name">Always-on Agent</span>
+      <span class="badge badge-dev" id="dev-badge" hidden>DEV MODE</span>
+    </div>
+    <div class="account">
+      <span class="budget-pill" id="budget" data-testid="budget">Loading budget…</span>
+      <span class="email" id="email" data-testid="email"></span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Conversations">
+      <button type="button" class="btn-new" id="new-conversation" data-testid="new-conversation">
+        <span aria-hidden="true">+</span> New conversation
+      </button>
+      <button type="button" class="list-toggle" id="list-toggle" aria-expanded="false" aria-controls="conversation-list">
+        Conversations <span id="conversation-count"></span>
+      </button>
+      <div class="section-label">Recent</div>
+      <ul class="conversation-list" id="conversation-list" data-testid="conversation-list"></ul>
+      <p class="empty-list" id="empty-list" hidden>No conversations yet.</p>
+    </aside>
+
+    <main class="chat" aria-label="Chat">
+      <div class="chat-header">
+        <h1 id="chat-title" data-testid="chat-title">New conversation</h1>
+        <div class="chips">
+          <span class="chip" id="sandbox-chip" data-testid="sandbox-chip" hidden></span>
+          <span class="chip chip-muted" id="sandbox-label">Docker · no network</span>
+        </div>
+      </div>
+      <div class="connection" id="connection" role="status" hidden></div>
+      <div class="messages" id="messages" data-testid="messages" aria-live="polite">
+        <div class="welcome" id="welcome">
+          <h2>What should the agent do?</h2>
+          <p>Each conversation gets its own Linux sandbox with Python. Ask it to write and run code, edit files, or explore an idea. It works one turn per message, then its sandbox goes to sleep.</p>
+        </div>
+      </div>
+      <form class="composer" id="composer" data-testid="composer">
+        <label for="message-input">Message the agent</label>
+        <div class="composer-row">
+          <textarea id="message-input" data-testid="message-input" rows="1" placeholder="Ask it to do something…" autocomplete="off"></textarea>
+          <button type="submit" class="btn-send" id="send" data-testid="send">Send</button>
+        </div>
+        <p class="composer-error" id="composer-error" data-testid="composer-error" role="alert" hidden></p>
+        <p class="composer-note">Runs in an isolated sandbox with no internet access. Each message wakes the agent for one turn.</p>
+      </form>
+    </main>
+
+    <aside class="details" aria-label="Last turn">
+      <details id="last-turn" data-testid="last-turn" open>
+        <summary>Last turn</summary>
+        <div class="details-body">
+          <p class="muted" id="last-turn-empty">No turn yet.</p>
+          <div id="last-turn-content" hidden>
+            <div class="metrics">
+              <div class="metric"><span class="metric-label">Enqueue → claim</span><span class="metric-value" id="m-claim" data-testid="m-claim">–</span></div>
+              <div class="metric"><span class="metric-label">Sandbox wake</span><span class="metric-value" id="m-wake" data-testid="m-wake">–</span></div>
+              <div class="metric"><span class="metric-label">Tokens in</span><span class="metric-value" id="m-in" data-testid="m-tokens-in">–</span></div>
+              <div class="metric"><span class="metric-label">Tokens out</span><span class="metric-value" id="m-out" data-testid="m-tokens-out">–</span></div>
+            </div>
+            <div class="timebar-label">Where the time went <span class="muted" id="m-total"></span></div>
+            <div class="timebar" id="timebar" data-testid="timebar" role="img" aria-label="Time breakdown">
+              <span class="seg seg-model"></span><span class="seg seg-wake"></span><span class="seg seg-tools"></span><span class="seg seg-other"></span>
+            </div>
+            <ul class="legend" id="legend"></ul>
+          </div>
+          <p class="details-note">The agent loop runs on the server and holds the API keys. The sandbox holds none.</p>
+        </div>
+      </details>
+    </aside>
+  </div>
+</body>
+</html>

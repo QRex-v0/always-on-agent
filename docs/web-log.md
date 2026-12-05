@@ -47,4 +47,12 @@ Read the worker, database layer, sandbox, tests, and the mockup in `docs/design/
 - `agent/web/`: `settings.py`, `auth.py` (Cloudflare Access verification, allowlist, dev mode), `store.py` (owner-scoped reads, turn snapshots, enqueue with all checks), `hub.py` (LISTEN fan-out), `app.py` (pages, JSON API, SSE, security headers, Host and Origin checks).
 - `agent web [--dev-user EMAIL]`.
 - Tests: `tests/test_web.py` (41 tests, including a live uvicorn server for the SSE stream and 8 kinds of invalid tokens). Full suite: 127 passed, 14 skipped.
+
+### M3: Frontend (about 10 minutes of active work)
+- Added a responsive three-column chat with tool cards, live model text, sandbox state, and last-turn metrics. Inter and JetBrains Mono are served locally with their licenses.
+- A real browser turn completed in 5.2 seconds before the interruption, but that run did not establish that partial text rendered. The Chromium regression test holds the model call open until the browser sees its text, then verifies actual Docker output, tool-card collapse, sandbox sleep, and the mobile layout.
+- Validation: 42 web API and browser tests passed. `node --check` passed.
+
 ## Blockers
+
+- The Droid session paused on upstream Anthropic linked billing, not the web app budget. Continued without a paid model request by using a deterministic model double and the real Docker sandbox.
