@@ -89,10 +89,10 @@ def create_app(
     app.state.settings = settings
 
     allowed_hosts = {"127.0.0.1", "localhost", "[::1]"}
-    if settings.public_hostname:
+    if settings.public_hostname and not settings.dev_mode:
         allowed_hosts.add(settings.public_hostname.lower())
     # Without a public hostname every request gets the "not configured" 503 anyway.
-    check_host = bool(settings.public_hostname) and not settings.dev_mode
+    check_host = settings.dev_mode or bool(settings.public_hostname)
 
     @app.middleware("http")
     async def guard(request: Request, call_next):

@@ -5,6 +5,7 @@
     agent worker --once | --loop [--sandbox ...]     process queued events
     agent show --conversation <id>                   print a conversation's history and action log
     agent web [--dev-user EMAIL]                     run the web server
+    agent dev                                        run a loopback dev server and Docker worker
 
 `uv run python -m agent.cli ...` works too. A bare task (no subcommand) means `run`.
 """
@@ -13,6 +14,7 @@ import argparse
 import json
 import logging
 import logging.handlers
+import os
 import signal
 import subprocess
 import sys
@@ -21,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import anthropic
+import psycopg
 
 from agent import config, db
 from agent.llm import AnthropicLLM
@@ -28,7 +31,7 @@ from agent.loop import run
 from agent.firecracker import FIRECRACKER_HIBERNATE_MODES, FirecrackerSandbox
 from agent.sandbox import HIBERNATE_MODES, DockerSandbox, LocalSandbox, Sandbox
 
-COMMANDS = ("run", "enqueue", "worker", "show", "web")
+COMMANDS = ("run", "enqueue", "worker", "show", "web", "dev")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
@@ -76,8 +79,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_web.add_argument("--log-file", type=Path, help="Also log to this file (rotated at 10 MB, 5 kept).")
 
+    p_dev = sub.add_parser("dev", help="Run the local web app and Docker worker on a separate database.")
+    p_dev.add_argument("--port", type=int, default=config.WEB_PORT + 1)
+
     args = parser.parse_args(argv)
-    commands = {"run": _cmd_run, "enqueue": _cmd_enqueue, "worker": _cmd_worker, "show": _cmd_show, "web": _cmd_web}
+    commands = {"run": _cmd_run, "enqueue": _cmd_enqueue, "worker": _cmd_worker, "show": _cmd_show,
+                "web": _cmd_web, "dev": _cmd_dev}
     return commands[args.command](args)
 
 
@@ -208,17 +215,84 @@ def _cmd_web(args: argparse.Namespace) -> int:
 
     setup_logging(args.log_file)
     port = args.port or (config.WEB_PORT + 1 if args.dev_user else config.WEB_PORT)
+    database = None
     if args.dev_user:
         problem = dev_mode_problem(args.host, port, config.WEB_PORT)
         if problem:
             print(f"refusing to start: {problem}", file=sys.stderr)
             return 2
-    app = create_app(WebSettings.from_config(dev_user=args.dev_user))
+        database = _dev_database()
+        if database is None:
+            return 2
+    app = create_app(WebSettings.from_config(dev_user=args.dev_user), database_url=database)
     uvicorn.run(
         app, host=args.host, port=port, proxy_headers=False, server_header=False,
         timeout_graceful_shutdown=5, log_config=None,
     )
     return 0
+
+
+def _dev_database() -> str | None:
+    from psycopg.conninfo import conninfo_to_dict
+
+    database = os.getenv("DEV_DATABASE_URL") or "postgresql:///always_on_agent_dev"
+    try:
+        dbname = conninfo_to_dict(database).get("dbname")
+        if dbname and dbname != conninfo_to_dict(config.DATABASE_URL).get("dbname"):
+            return database
+    except psycopg.Error:
+        pass
+    print("DEV_DATABASE_URL must name a different database from DATABASE_URL.", file=sys.stderr)
+    return None
+
+
+def _cmd_dev(args: argparse.Namespace) -> int:
+    host = "127.0.0.1"
+    problem = dev_mode_problem(host, args.port, config.WEB_PORT)
+    if problem or not 0 < args.port < 65536:
+        print(f"refusing to start: {problem or 'invalid port'}", file=sys.stderr)
+        return 2
+    # Require a separate database even when DATABASE_URL points at a production deployment.
+    database = _dev_database()
+    if database is None:
+        return 2
+    if not config.ANTHROPIC_API_KEY:
+        print("ANTHROPIC_API_KEY is required by the development worker.", file=sys.stderr)
+        return 1
+    try:
+        with db.connect(database) as conn:
+            db.apply_schema(conn)
+    except psycopg.Error:
+        print("Cannot connect to DEV_DATABASE_URL. Start PostgreSQL and create the development database.", file=sys.stderr)
+        return 1
+    env = {**os.environ, "SANDBOX_NETWORK": "none", "SANDBOX_HIBERNATE": "stop"}
+    base = [sys.executable, "-m", "agent.cli"]
+    commands = [
+        [*base, "web", "--host", host, "--port", str(args.port), "--dev-user", "dev@localhost"],
+        [*base, "worker", "--loop", "--sandbox", "docker"],
+    ]
+    print(f"Developer app: http://{host}:{args.port}/ (Ctrl-C to stop both processes)", flush=True)
+    procs: list[subprocess.Popen] = []
+    try:
+        signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+        for command, child_env in zip(commands, (env, {**env, "DATABASE_URL": database})):
+            procs.append(subprocess.Popen(command, env=child_env, start_new_session=True))
+        while all(p.poll() is None for p in procs):
+            time.sleep(0.25)
+        print("A development process exited; stopping the other.", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
 
 
 def setup_logging(log_file: Path | None) -> None:

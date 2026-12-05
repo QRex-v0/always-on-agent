@@ -57,7 +57,7 @@ def conn():
 
 def make_client(settings: WebSettings = SETTINGS) -> TestClient:
     app = create_app(settings, database_url=config.TEST_DATABASE_URL, verifier=verifier())
-    return TestClient(app, base_url=f"http://{HOST}")
+    return TestClient(app, base_url="http://127.0.0.1" if settings.dev_mode else f"http://{HOST}")
 
 
 @pytest.fixture
@@ -158,6 +158,11 @@ def test_dev_mode_signs_in_the_dev_user(conn):
         r = c.get("/api/me")
     assert r.status_code == 200
     assert r.json() == r.json() | {"email": "dev@localhost", "dev_mode": True}
+
+
+def test_dev_mode_refuses_non_loopback_hosts(conn):
+    with make_client(dataclasses.replace(SETTINGS, dev_user="dev@localhost")) as c:
+        assert c.get("/api/me", headers={"Host": HOST}).status_code == 421
 
 
 @pytest.mark.parametrize("header", ["Cf-Ray", "Cf-Connecting-Ip", "Cf-Access-Jwt-Assertion", "CDN-Loop"])

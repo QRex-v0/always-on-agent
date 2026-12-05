@@ -57,6 +57,10 @@ Read the worker, database layer, sandbox, tests, and the mockup in `docs/design/
 - All four Chromium scenarios passed: invited user streams a turn and sees real Docker output; uninvited user gets 403; a budget-exhausted user gets 402 and no new event; a second user cannot open the first user's conversation and can start their own.
 - Tests use locally signed JWTs and a test public key, not a live Cloudflare account. The worker uses a deterministic model response, not a paid API.
 
+### M5: Local startup and launchd definitions (about 5 minutes)
+- `uv run agent dev` supervises a loopback-only fake-user web server and a Docker worker, with networking off and an isolated PostgreSQL database.
+- Generated login and boot jobs for both services, with `KeepAlive` and `RunAtLoad`. The generator writes files only, not macOS settings. A fresh-database startup smoke test served the fake user and started the idle worker, then stopped both with SIGTERM. `plutil` validated all four definitions. Actual launchd integration and reboot still need authorization and a boot-ready Docker runtime.
+
 ## Blockers
 
 - The Droid session paused on upstream Anthropic linked billing, not the web app budget. Continued without a paid model request by using a deterministic model double and the real Docker sandbox.
