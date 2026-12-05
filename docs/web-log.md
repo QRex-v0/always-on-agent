@@ -91,4 +91,8 @@ Tests cover overlapping calls by different users, rejection while another reserv
 
 Docker workers remove stopped web conversation containers idle for 24 hours by default, without deleting workspaces or history. Pending/running conversations are skipped and a conversation row lock coordinates removal with enqueue. The web API limits each owner to 50 conversations by default and allows follow-ups at the limit. Configure `SANDBOX_IDLE_HOURS` and `MAX_CONVERSATIONS_PER_USER` to change these defaults. Tests exercise removal and recreation with real Docker, queued-turn protection, and cap isolation.
 
+### Review fix 3: Separate rotating worker logs
+
+With `--concurrency N --log-file worker.log`, the supervisor keeps `worker.log` and children use stable `worker.worker-1.log` through `worker.worker-N.log` paths. The supervisor test verifies that no child shares a rotating file with another child or the supervisor.
+
 - The Droid session paused on upstream Anthropic linked billing, not the web app budget. Continued without a paid model request by using a deterministic model double and the real Docker sandbox.

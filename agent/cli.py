@@ -320,10 +320,14 @@ def _supervise_workers(args: argparse.Namespace) -> int:
         child += ["--hibernate", args.hibernate]
     if args.no_approval:
         child.append("--no-approval")
-    if args.log_file:
-        child += ["--log-file", str(args.log_file)]
     log = logging.getLogger("agent.supervisor")
-    procs = [subprocess.Popen(child) for _ in range(args.concurrency)]
+    procs = []
+    for slot in range(1, args.concurrency + 1):
+        command = child.copy()
+        if path := args.log_file:
+            child_log = path.with_name(f"{path.stem}.worker-{slot}{path.suffix}")
+            command += ["--log-file", str(child_log)]
+        procs.append(subprocess.Popen(command))
     log.info("started %s worker processes: %s", len(procs), [p.pid for p in procs])
     stopping = False
 
