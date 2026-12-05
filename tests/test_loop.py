@@ -193,6 +193,18 @@ class _FakeClient:
         return self._message
 
 
+def test_anthropic_client_has_explicit_timeout_and_no_retries(monkeypatch):
+    from agent import config
+
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test-key-not-used")
+    client = AnthropicLLM()._client
+    try:
+        assert client.timeout == 120.0
+        assert client.max_retries == 0
+    finally:
+        client.close()
+
+
 def test_anthropic_llm_cache_usage_defaults_to_zero():
     message = make_message(
         TextBlock(type="text", text="hi"),

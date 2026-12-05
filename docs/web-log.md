@@ -95,4 +95,10 @@ Docker workers remove stopped web conversation containers idle for 24 hours by d
 
 With `--concurrency N --log-file worker.log`, the supervisor keeps `worker.log` and children use stable `worker.worker-1.log` through `worker.worker-N.log` paths. The supervisor test verifies that no child shares a rotating file with another child or the supervisor.
 
+### Review fix 4: Anthropic request timeout
+
+The default Anthropic client uses an explicit 120-second SDK timeout for token estimation and generation, with no automatic retries. For streaming this is a transport timeout, not a total turn deadline. The offline client test verifies the configured timeout and retry policy. No launchd jobs were installed or restarted during the fixes.
+
+After all four fixes, 139 tests passed (including the four Chromium scenarios), 14 Firecracker tests skipped, and `node --check` passed. LaunchAgent installation and restart verification are pending explicit approval.
+
 - The Droid session paused on upstream Anthropic linked billing, not the web app budget. Continued without a paid model request by using a deterministic model double and the real Docker sandbox.
