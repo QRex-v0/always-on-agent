@@ -4,6 +4,8 @@ The worker checks them before every model call; the web server checks them befor
 enqueueing a message and shows what is left.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -12,6 +14,20 @@ from zoneinfo import ZoneInfo
 import psycopg
 
 from agent import config
+
+# Session lock so streamed notifications and the usage row still commit independently.
+_MODEL_BUDGET_LOCK = 0x616F6102
+
+
+@contextmanager
+def model_budget_lock(conn: psycopg.Connection) -> Iterator[None]:
+    """Serialize admission through the usage write, not the whole sandbox turn."""
+    conn.execute("SELECT pg_advisory_lock(%s)", (_MODEL_BUDGET_LOCK,))
+    try:
+        yield
+    finally:
+        if not conn.closed:
+            conn.execute("SELECT pg_advisory_unlock(%s)", (_MODEL_BUDGET_LOCK,))
 
 
 class BudgetExceededError(RuntimeError):

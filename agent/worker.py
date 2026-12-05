@@ -44,6 +44,9 @@ class ActionLogObserver:
     def _notify(self, kind: str, **extra: Any) -> None:
         _notify(self._conn, self._event, kind, **extra)
 
+    def model_call_scope(self):
+        return budget.model_budget_lock(self._conn)
+
     def on_step(self, step_no: int) -> None:
         db.renew_lease(self._conn, self._event, self._lease_s)
         budget.check_before_model_call(self._conn, self._event["conversation_id"])

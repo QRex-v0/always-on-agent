@@ -64,6 +64,21 @@ Read the worker, database layer, sandbox, tests, and the mockup in `docs/design/
 ### M6: Deployment guide (about 3 minutes)
 - Added `docs/deploy.md` with local setup, login and boot service installation, and the order for setting up Cloudflare Access before publishing the tunnel route. Checked dashboard steps against Cloudflare's current documentation. No Cloudflare account, DNS, credentials, or macOS settings were changed.
 
-## Blockers
+### M7: Release verification (about 4 minutes)
+- Serialized model admission through the committed `llm_calls` usage row with a PostgreSQL advisory lock. Tool execution is outside the lock. A two-worker test observed the second worker waiting, then rejecting the call as soon as the first worker's usage committed.
+- Final offline suite: 133 passed, 14 skipped because the optional Firecracker daemon was unavailable. All four required Chromium scenarios passed with real PostgreSQL and Docker. `node --check` passed. Pytest reported one deprecation warning from the Playwright plugin.
+
+## Final status
+
+The authenticated browser UI, owner-scoped history and streams, PostgreSQL-backed rate limit, budget rejection, and per-conversation offline Docker are implemented. The dev launcher, launchd file generator, and [deployment guide](deploy.md) are in place.
+
+Not production-verified:
+
+- **Strict dollar ceiling:** Admission stops once recorded spend reaches the budget, and concurrent workers cannot race past that check. An already-admitted call can still push spend over the limit, and provider usage from an interrupted request may not be available. This is not a hard billing ceiling. It needs a reliable pre-call cost bound and durable accounting for in-flight calls before treating these numbers as guaranteed caps.
+- **Mac boot:** The generated login and boot plists passed `plutil`. They were not installed or reboot-tested. The configured login-managed Docker and PostgreSQL need a boot-ready setup for service before GUI sign-in. No system settings were changed.
+- **Cloudflare:** Access JWTs were verified against local test keys, not a live Access deployment. The account owner must finish the dashboard steps and verify the public sign-in.
+- **Independent review:** Not run for this implementation.
+
+## Blockers encountered
 
 - The Droid session paused on upstream Anthropic linked billing, not the web app budget. Continued without a paid model request by using a deterministic model double and the real Docker sandbox.

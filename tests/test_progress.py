@@ -1,8 +1,11 @@
 """Budgets, progress notifications, and streamed text in the worker. FakeLLM only: no API calls."""
 
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
+from threading import Event
 
 import psycopg
 import pytest
@@ -169,6 +172,49 @@ def test_global_budget_applies_to_conversations_without_an_owner(conn, sandbox, 
     event_id = db.enqueue(conn, "cli", "hi")
     process_one(conn, sandbox, FakeLLM([]), runs_dir=tmp_path)
     assert conn.execute("SELECT stop_reason FROM events WHERE id = %s", (event_id,)).fetchone()["stop_reason"] == "budget"
+
+
+def test_two_workers_cannot_admit_calls_against_the_same_remaining_budget(conn, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "GLOBAL_DAILY_BUDGET_USD", 0.1)
+    monkeypatch.setattr(config, "PRICE_INPUT_PER_MTOK", 1000.0)
+    db.enqueue(conn, "first-worker", "first")
+    second_id = db.enqueue(conn, "second-worker", "second")
+    calling, release = Event(), Event()
+
+    class HeldLLM(FakeLLM):
+        def complete(self, system, messages, tools):
+            calling.set()
+            assert release.wait(timeout=10)
+            return super().complete(system, messages, tools)
+
+    first = HeldLLM([text_response("ok", input_tokens=100)])
+    second = FakeLLM([text_response("must not be called")])
+
+    def process(model, workspace):
+        with db.connect(config.TEST_DATABASE_URL) as worker_conn:
+            process_one(worker_conn, LocalSandbox(workspace, require_approval=False), model, runs_dir=tmp_path)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        one = workers.submit(process, first, tmp_path / "a")
+        try:
+            assert calling.wait(timeout=5)
+            two = workers.submit(process, second, tmp_path / "b")
+            deadline = time.monotonic() + 5
+            while not conn.execute(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+                "AND objid = %s AND NOT granted) AS waiting",
+                (budget._MODEL_BUDGET_LOCK,),
+            ).fetchone()["waiting"]:
+                assert not two.done() and time.monotonic() < deadline
+                time.sleep(0.025)
+        finally:
+            release.set()
+        one.result(timeout=5)
+        two.result(timeout=5)
+
+    assert len(first.calls) == 1 and not second.calls
+    public_status = conn.execute("SELECT status, stop_reason FROM events WHERE id = %s", (second_id,)).fetchone()
+    assert public_status == {"status": "failed", "stop_reason": "budget"}
 
 
 # Per-attempt rows, stored text, cost
