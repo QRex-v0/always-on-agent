@@ -1,5 +1,35 @@
 # BACKLOG.md
 
+## Paused (2026-12-05)
+
+**Done**
+- Stages 1-3: agent loop; event-driven worker on PostgreSQL (leases + fencing, per-conversation ordering, LISTEN/NOTIFY); Docker sandbox per conversation.
+- Environment probe + `edit_file`.
+- Firecracker backend, one microVM per conversation (`--sandbox firecracker`). Monitor verdict: Accept (docs/firecracker-review.md).
+
+**Headline numbers** (single runs, Mac mini M4 Pro, OrbStack / Lima nested virtualization)
+- Idle wake to ready: Docker ~134 ms vs Firecracker snapshot restore ~212 ms.
+- Memory state kept after wake: 20/20 Firecracker vs 0/20 `docker stop`.
+- Hibernated Firecracker VM: 0 RAM, ~71 MiB snapshot on disk.
+- One real Docker turn: sandbox 3% of time, model calls 93%.
+- Conclusion: Firecracker's value is preserved memory state with zero idle RAM, not faster wake-up.
+
+**Before relying on Firecracker long-running** (from the monitor's verdict)
+- GC per-conversation disks and snapshots.
+- Remove the test-only `crash` op from the production protocol.
+- Move the daemon token out of the repo directory.
+- Make the commit step fail when tests fail.
+
+**Process lesson:** the author agent read the monitor's review file while it was being written, which broke review independence. Next time keep monitor output outside the author's view (separate branch or outside the repo).
+
+**Next when resuming, in order**
+1. Rewrite README.md for a developer-community audience (the current one was written for interviewers), built around the Firecracker vs Docker finding.
+2. A write-up/article with the data.
+3. The competitor-monitoring agent as the first real use case. It needs a browser in the sandbox; see the headless-browser experiment below.
+
+**Machine state:** the Lima VM `aoa-fc` is stopped to free memory. Run `limactl start aoa-fc` before using `--sandbox firecracker`.
+
+## Parking lot
 Parking lot for known gaps and ideas. Not being worked on now; pick items up deliberately, one stage at a time.
 
 - **Context compaction.** Conversation history grows without bound, and every turn resends all of it. Summarize or trim old turns, and measure the effect on input tokens and on prompt-cache hits.
