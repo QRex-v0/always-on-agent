@@ -2,6 +2,7 @@
 
 import logging
 import json
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -14,7 +15,7 @@ from agent import budget, config, db, loop
 from agent.budget import BudgetExceededError
 from agent.llm import LLM
 from agent.loop import StepInfo
-from agent.sandbox import Sandbox
+from agent.sandbox import DockerError, DockerSandbox, Sandbox
 
 log = logging.getLogger(__name__)
 
@@ -246,6 +247,46 @@ def drain(conn: psycopg.Connection, sandbox: SandboxSource, llm: LLM, **kwargs: 
     return processed
 
 
+def reap_idle_docker(conn: psycopg.Connection, sandbox_factory, idle_hours: int) -> int:
+    """Reap a small batch after a drain, preserving workspaces and all database history."""
+    candidates = conn.execute(
+        """SELECT id FROM conversations WHERE last_activity_at < now() - make_interval(hours => %s)
+           AND sandbox_cleaned_at IS NULL AND NOT EXISTS (
+               SELECT FROM events WHERE conversation_id = conversations.id AND status IN ('pending', 'running'))
+           ORDER BY last_activity_at LIMIT 16""",
+        (idle_hours,),
+    ).fetchall()
+    removed = 0
+    for candidate in candidates:
+        cid = candidate["id"]
+        with conn.transaction():
+            row = conn.execute(
+                """SELECT id FROM conversations WHERE id = %s AND sandbox_cleaned_at IS NULL
+                   AND last_activity_at < now() - make_interval(hours => %s)
+                   FOR UPDATE SKIP LOCKED""",
+                (cid, idle_hours),
+            ).fetchone()
+            if not row or conn.execute(
+                "SELECT 1 FROM events WHERE conversation_id = %s AND status IN ('pending', 'running') LIMIT 1",
+                (cid,),
+            ).fetchone():
+                continue
+            try:
+                sandbox: DockerSandbox = sandbox_factory(cid)
+                if not sandbox.remove_stopped():
+                    continue
+            except (DockerError, OSError, subprocess.TimeoutExpired):
+                log.warning("idle Docker cleanup failed for conversation %s", cid)
+                continue
+            conn.execute(
+                "UPDATE conversations SET sandbox_state = 'asleep', sandbox_cleaned_at = now() WHERE id = %s",
+                (cid,),
+            )
+            db.notify_progress(conn, cid, None, "sandbox")
+            removed += 1
+    return removed
+
+
 def run_forever(
     conn: psycopg.Connection,
     listen_conn: psycopg.Connection,
@@ -254,6 +295,7 @@ def run_forever(
     *,
     poll_interval_s: float = POLL_INTERVAL_S,
     stop: threading.Event | None = None,
+    docker_idle_hours: int | None = None,
     **kwargs: Any,
 ) -> None:
     """Sleep on LISTEN until an event arrives (or the poll timeout fires), then drain the queue.
@@ -265,8 +307,12 @@ def run_forever(
     listen_conn.execute(f"LISTEN {db.NOTIFY_CHANNEL}")
     # LISTEN first, then drain: an event enqueued in between is either drained now or wakes us later.
     processed = drain(conn, sandbox, llm, **kwargs)
+    last_cleanup = float("-inf")
     log.info("startup: processed %s event(s)", processed)
     while stop is None or not stop.is_set():
+        if docker_idle_hours is not None and time.monotonic() - last_cleanup >= 60:
+            reap_idle_docker(conn, sandbox, docker_idle_hours)
+            last_cleanup = time.monotonic()
         notifications = list(listen_conn.notifies(timeout=poll_interval_s, stop_after=1))
         source = "notification" if notifications else "fallback poll"
         processed = drain(conn, sandbox, llm, **kwargs)

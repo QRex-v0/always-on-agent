@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 
 CREATE INDEX IF NOT EXISTS conversations_owner_idx ON conversations (owner_email, last_activity_at DESC);
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS sandbox_cleaned_at TIMESTAMPTZ;
 
 -- Columns added after the first release. ADD COLUMN IF NOT EXISTS keeps this file idempotent.
 -- attempt: the event attempt that wrote the row, so a view can show only the latest attempt.

@@ -441,6 +441,16 @@ class DockerSandbox:
         self._probe_file.unlink(missing_ok=True)
         self._probe_output = None
 
+    def remove_stopped(self) -> bool:
+        """Remove a stopped container without forcing it or deleting its workspace."""
+        if self.status() is not None:
+            proc = _docker("rm", self.name, check=False)
+            if proc.returncode != 0 and "no such container" not in proc.stderr.lower():
+                return False
+        self._probe_file.unlink(missing_ok=True)
+        self._probe_output = None
+        return True
+
     def _create(self) -> None:
         _docker(
             "run", "--detach", "--init",

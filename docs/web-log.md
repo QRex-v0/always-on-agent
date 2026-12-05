@@ -87,4 +87,8 @@ The global lock now covers only a two-second-bounded database reservation transa
 
 Tests cover overlapping calls by different users, rejection while another reservation is outstanding, and interrupted streams remaining charged.
 
+### Review fix 2: Idle container cleanup and conversation cap
+
+Docker workers remove stopped web conversation containers idle for 24 hours by default, without deleting workspaces or history. Pending/running conversations are skipped and a conversation row lock coordinates removal with enqueue. The web API limits each owner to 50 conversations by default and allows follow-ups at the limit. Configure `SANDBOX_IDLE_HOURS` and `MAX_CONVERSATIONS_PER_USER` to change these defaults. Tests exercise removal and recreation with real Docker, queued-turn protection, and cap isolation.
+
 - The Droid session paused on upstream Anthropic linked billing, not the web app budget. Continued without a paid model request by using a deterministic model double and the real Docker sandbox.

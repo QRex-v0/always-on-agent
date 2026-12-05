@@ -300,6 +300,18 @@ def test_rate_limit_per_minute(conn):
         assert post(c, "/api/conversations", BOB, "bob is not limited by alice").status_code == 201
 
 
+def test_conversation_cap_is_per_user_and_allows_followups(conn):
+    with make_client(dataclasses.replace(SETTINGS, max_conversations_per_user=1)) as c:
+        first = post(c, "/api/conversations", ALICE, "first")
+        cid = first.json()["conversation"]["id"]
+        assert first.status_code == 201
+        refused = post(c, "/api/conversations", ALICE, "second")
+        assert refused.status_code == 409 and refused.json()["code"] == "conversation_limit"
+        assert post(c, "/api/conversations", BOB, "other user").status_code == 201
+        conn.execute("UPDATE events SET status = 'done' WHERE conversation_id = %s", (cid,))
+        assert post(c, f"/api/conversations/{cid}/messages", ALICE, "follow-up").status_code == 201
+
+
 def test_rate_limit_holds_under_concurrent_requests(conn):
     with make_client(dataclasses.replace(SETTINGS, rate_per_minute=3)) as c:
         results: list[int] = []

@@ -10,7 +10,8 @@ from anthropic.types import TextBlock
 
 from agent import config, db
 from agent.sandbox import DockerSandbox, PathOutsideSandboxError, sanitize_conversation_id
-from agent.worker import process_one
+from agent.worker import process_one, reap_idle_docker
+from test_progress import conn
 from test_loop import FakeLLM, bash_call, make_response
 
 
@@ -57,6 +58,26 @@ def _container_cmdlines(name: str) -> list[str]:
 def _inspect(name: str) -> dict:
     out = subprocess.run(["docker", "container", "inspect", name], capture_output=True, text=True, check=True)
     return json.loads(out.stdout)[0]
+
+
+@needs_docker
+def test_idle_cleanup_preserves_workspace_and_skips_queued_turns(conn, make_sandbox):
+    idle, queued = make_sandbox("idle"), make_sandbox("queued")
+    sandboxes = {s.conversation_id: s for s in (idle, queued)}
+    for sandbox in sandboxes.values():
+        conn.execute("INSERT INTO conversations (id, owner_email, title) VALUES (%s, 'a@example.com', 'test')",
+                     (sandbox.conversation_id,))
+        sandbox.ensure_running()
+        sandbox.write_file("keep.txt", "persistent")
+        sandbox.hibernate("stop")
+    db.enqueue(conn, queued.conversation_id, "queued message")
+    conn.execute("UPDATE conversations SET last_activity_at = now() - interval '2 days'")
+
+    assert reap_idle_docker(conn, sandboxes.__getitem__, 24) == 1
+    assert idle.status() is None and queued.status() == "exited"
+    assert reap_idle_docker(conn, sandboxes.__getitem__, 24) == 0
+    assert idle.ensure_running().kind == "created"
+    assert idle.read_file("keep.txt") == "persistent"
 
 
 def test_sanitize_conversation_id():

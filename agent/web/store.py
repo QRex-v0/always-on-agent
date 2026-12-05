@@ -231,13 +231,20 @@ def enqueue_message(
         if message:
             raise Rejected(402, "over_budget", message)
         if conversation_id is None:
+            count = conn.execute(
+                "SELECT count(*) AS n FROM conversations WHERE owner_email = %s", (email,),
+            ).fetchone()["n"]
+            if count >= settings.max_conversations_per_user:
+                raise Rejected(
+                    409, "conversation_limit",
+                    f"You have reached the limit of {settings.max_conversations_per_user} conversations. "
+                    "Send your message in an existing conversation.",
+                )
             conversation_id = new_conversation_id()
             conn.execute(
                 "INSERT INTO conversations (id, owner_email, title) VALUES (%s, %s, %s)",
                 (conversation_id, email, make_title(text)),
             )
-        else:
-            conn.execute("UPDATE conversations SET last_activity_at = now() WHERE id = %s", (conversation_id,))
         event_id = db.enqueue(conn, conversation_id, text)
     return conversation_id, event_id
 

@@ -16,6 +16,7 @@ class WebSettings:
     rate_per_minute: int = 5
     rate_per_hour: int = 60
     max_message_chars: int = 8000
+    max_conversations_per_user: int = 50
     sandbox_label: str = "Docker · no network"
     brand: str = "Oriens Labs"
     product_name: str = "Always-on Agent"
@@ -33,6 +34,7 @@ class WebSettings:
             rate_per_minute=config.RATE_LIMIT_PER_MINUTE,
             rate_per_hour=config.RATE_LIMIT_PER_HOUR,
             max_message_chars=config.MAX_MESSAGE_CHARS,
+            max_conversations_per_user=config.MAX_CONVERSATIONS_PER_USER,
             sandbox_label="Docker · no network" if network == "none" else f"Docker · network: {network}",
         )
 

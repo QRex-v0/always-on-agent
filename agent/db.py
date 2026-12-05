@@ -41,6 +41,11 @@ def apply_schema(conn: psycopg.Connection) -> None:
 
 def enqueue(conn: psycopg.Connection, conversation_id: str, payload: str) -> int:
     with conn.transaction():
+        # Coordinate with idle cleanup, including sends made through the CLI.
+        conn.execute(
+            "UPDATE conversations SET last_activity_at = clock_timestamp(), sandbox_cleaned_at = NULL WHERE id = %s",
+            (conversation_id,),
+        )
         row = conn.execute(
             "INSERT INTO events (conversation_id, payload, status) VALUES (%s, %s, 'pending') RETURNING id",
             (conversation_id, payload),

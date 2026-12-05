@@ -192,7 +192,11 @@ def _cmd_worker(args: argparse.Namespace) -> int:
             return 0
         with db.connect(autocommit=True) as listen_conn:
             try:
-                worker.run_forever(conn, listen_conn, sandbox, llm, **options)
+                worker.run_forever(
+                    conn, listen_conn, sandbox, llm,
+                    docker_idle_hours=config.SANDBOX_IDLE_HOURS if args.sandbox == "docker" else None,
+                    **options,
+                )
             except KeyboardInterrupt:
                 return 130
     return 0
