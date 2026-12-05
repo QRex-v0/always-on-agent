@@ -53,6 +53,10 @@ Read the worker, database layer, sandbox, tests, and the mockup in `docs/design/
 - A real browser turn completed in 5.2 seconds before the interruption, but that run did not establish that partial text rendered. The Chromium regression test holds the model call open until the browser sees its text, then verifies actual Docker output, tool-card collapse, sandbox sleep, and the mobile layout.
 - Validation: 42 web API and browser tests passed. `node --check` passed.
 
+### M4: Playwright acceptance tests (about 2 minutes)
+- All four Chromium scenarios passed: invited user streams a turn and sees real Docker output; uninvited user gets 403; a budget-exhausted user gets 402 and no new event; a second user cannot open the first user's conversation and can start their own.
+- Tests use locally signed JWTs and a test public key, not a live Cloudflare account. The worker uses a deterministic model response, not a paid API.
+
 ## Blockers
 
 - The Droid session paused on upstream Anthropic linked billing, not the web app budget. Continued without a paid model request by using a deterministic model double and the real Docker sandbox.

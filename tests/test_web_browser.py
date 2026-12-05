@@ -7,10 +7,11 @@ from anthropic.types import TextBlock
 from playwright.sync_api import expect
 
 from agent import config, db
+from agent.budget import status
 from agent.worker import process_one
 from test_docker_sandbox import make_sandbox, needs_docker
 from test_loop import FakeLLM, bash_call, make_response
-from test_web import ALICE, as_user, conn, live_server, text
+from test_web import ALICE, BOB, CAROL, as_user, conn, live_server, spend, text
 
 
 @needs_docker
@@ -85,3 +86,46 @@ def test_invited_user_sees_live_turn_and_tool_result(live_server, page, browser,
         assert phone.evaluate("document.documentElement.scrollWidth === innerWidth")
     finally:
         phone.close()
+
+
+def test_uninvited_user_is_rejected(live_server, page):
+    page.set_extra_http_headers(as_user(CAROL))
+    assert page.goto(live_server).status == 403
+    expect(page.get_by_test_id("auth-error")).to_contain_text("isn't on the invite list")
+    expect(page.get_by_test_id("composer")).to_have_count(0)
+
+
+def test_over_budget_message_is_not_enqueued(live_server, page, conn):
+    spend(conn, ALICE, status(conn, ALICE).user_budget)
+    page.set_extra_http_headers(as_user(ALICE))
+    page.goto(live_server)
+    expect(page.get_by_test_id("budget")).to_have_text("Daily budget used up")
+    page.get_by_test_id("message-input").fill("A message that must not reach the queue")
+    with page.expect_response(lambda r: r.url.endswith("/api/conversations") and r.request.method == "POST") as sent:
+        page.get_by_test_id("send").click()
+    assert sent.value.status == 402
+    expect(page.get_by_test_id("composer-error")).to_contain_text("daily budget")
+    assert conn.execute("SELECT count(*) AS n FROM events").fetchone()["n"] == 1
+
+
+def test_second_user_cannot_open_first_users_conversation(live_server, page, browser):
+    page.set_extra_http_headers(as_user(ALICE))
+    page.goto(live_server)
+    expect(page.get_by_test_id("email")).to_have_text(ALICE)
+    page.get_by_test_id("message-input").fill("Alice's private conversation")
+    page.get_by_test_id("send").click()
+    expect(page.get_by_test_id("user-message")).to_have_text("Alice's private conversation")
+
+    other = browser.new_page(extra_http_headers=as_user(BOB))
+    try:
+        other.goto(page.url)
+        expect(other.get_by_test_id("email")).to_have_text(BOB)
+        expect(other.get_by_test_id("composer-error")).to_contain_text("isn't yours")
+        expect(other.get_by_test_id("conversation-item")).to_have_count(0)
+        expect(other.get_by_text("Alice's private conversation")).to_have_count(0)
+        other.get_by_test_id("message-input").fill("Bob's own conversation")
+        other.get_by_test_id("send").click()
+        expect(other.get_by_test_id("user-message")).to_have_text("Bob's own conversation")
+        expect(other.get_by_test_id("conversation-item")).to_have_count(1)
+    finally:
+        other.close()
