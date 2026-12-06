@@ -223,7 +223,14 @@ def test_a_retried_turn_does_not_file_twice(conn, api, tmp_path):
     conversation_id = link_chat(conn, CHAT, ALICE)
     event_id = db.enqueue(conn, conversation_id, "check", source="telegram", reply_chat_id=CHAT)
     create = call("t1", "schedule_create", {"task": "check", "interval_minutes": 15})
-    llm = FakeLLM([make_response(create, stop_reason="tool_use")])  # then runs out: the attempt fails
+
+    class FailsAfterCreate(FakeLLM):
+        def complete(self, system, messages, tools):
+            if self.calls:
+                raise ConnectionError("connection reset")  # transient, so the turn is retried
+            return super().complete(system, messages, tools)
+
+    llm = FailsAfterCreate([make_response(create, stop_reason="tool_use")])
     process_one(conn, LocalSandbox(tmp_path / "ws", require_approval=False), llm, runs_dir=tmp_path,
                 telegram_api=api)
     assert conn.execute("SELECT status FROM events WHERE id = %s", (event_id,)).fetchone()["status"] == "pending"

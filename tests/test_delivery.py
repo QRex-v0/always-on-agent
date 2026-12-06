@@ -66,7 +66,7 @@ def monitor_case(conn, api, tmp_path):
     api.deliver_then_fail = [TIMEOUT]
     llm = ScriptedLLM([
         notify("toolu_a1", "The page changed"),
-        RuntimeError("model unavailable"),
+        ConnectionError("model unavailable"),
         notify("toolu_b1", "The page has changed"),  # attempt 2: a new model call, new id, new text
         answer(),
     ])

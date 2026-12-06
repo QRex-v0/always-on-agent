@@ -9,10 +9,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import anthropic
 import psycopg
 
 from agent import budget, config, db, loop, schedules, telegram, tools
 from agent.budget import BudgetExceededError
+from agent.firecracker import FirecrackerError
 from agent.llm import LLM
 from agent.loop import HostTool, StepInfo
 from agent.sandbox import DockerError, DockerSandbox, Sandbox
@@ -212,8 +214,16 @@ def process_one(
             _after_failure(conn, telegram_api, event, str(exc), budget_exceeded=True)
         return event
     except BaseException as exc:
-        # BaseException too: on Ctrl-C, hand the event back now instead of waiting for the lease.
         error = f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, Exception) and not is_transient(exc):
+            held = _fail_quietly(conn, event, error, "error")
+            log.error("event %s attempt %s failed permanently, not retrying: %s", event["id"], event["attempts"], error)
+            if held:
+                _notify(conn, event, "failed")
+                _after_failure(conn, telegram_api, event, "The agent hit an error on this message that retrying "
+                               "would not fix, so it stopped.")
+            return event
+        # BaseException too: on Ctrl-C, hand the event back now instead of waiting for the lease.
         status = _release_quietly(conn, event, error)
         log.error("event %s attempt %s failed (%s): %s", event["id"], event["attempts"], status, error)
         if status in ("pending", "failed"):
@@ -316,6 +326,28 @@ def _release_quietly(conn: psycopg.Connection, event: dict[str, Any], error: str
         # The lease will expire and the event will be re-claimed (or failed) anyway.
         return f"not released: {type(db_exc).__name__}"
     return status or "lease lost"
+
+
+# Error types an SSE "error" event can carry that are worth retrying.
+_TRANSIENT_API_ERROR_TYPES = frozenset({"overloaded_error", "api_error", "rate_limit_error"})
+
+
+def is_transient(exc: BaseException) -> bool:
+    """Whether running the turn again could succeed: timeouts, lost connections, 429, 5xx, overloaded.
+
+    Anything else (400 invalid request, 401, 404, a bug in our code) fails the same way every time.
+    """
+    if isinstance(exc, (anthropic.APIConnectionError, TimeoutError, ConnectionError, subprocess.TimeoutExpired,
+                        psycopg.OperationalError, DockerError, FirecrackerError, db.LeaseLostError)):
+        return True
+    if isinstance(exc, anthropic.APIStatusError):
+        if exc.status_code == 429 or exc.status_code >= 500:
+            return True
+        # An error sent mid-stream carries the stream's 200 status; only the body names the error type.
+        body = exc.body if isinstance(exc.body, dict) else {}
+        error = body.get("error") if isinstance(body.get("error"), dict) else {}
+        return error.get("type") in _TRANSIENT_API_ERROR_TYPES
+    return False
 
 
 def drain(conn: psycopg.Connection, sandbox: SandboxSource, llm: LLM, **kwargs: Any) -> int:

@@ -190,6 +190,8 @@ def _user_error(event: dict[str, Any]) -> str | None:
     if event["status"] == "failed":
         if event["stop_reason"] == "budget":
             return event["error"]
+        if event["stop_reason"] == "error":
+            return "The agent hit an error on this turn that retrying would not fix, so it stopped."
         return "The agent hit an internal error on this turn and gave up after retrying."
     if event["status"] == "pending" and event["attempts"] > 0:
         return "The last attempt failed; retrying."

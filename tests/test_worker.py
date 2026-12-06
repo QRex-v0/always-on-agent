@@ -4,13 +4,15 @@ import threading
 import time
 from typing import Any
 
+import anthropic
+import httpx2
 import psycopg
 import pytest
 from anthropic.types import TextBlock, ToolUseBlock
 
 from agent import config, db
 from agent.llm import LLMResponse
-from agent.sandbox import ExecResult, LocalSandbox
+from agent.sandbox import DockerError, ExecResult, LocalSandbox
 from agent.worker import process_one, run_forever
 from test_loop import FakeLLM, bash_call, make_response
 
@@ -50,7 +52,7 @@ def insert_event(conn, conversation_id: str, status: str, attempts: int, lease_o
 
 class FailingLLM:
     def complete(self, system, messages, tools):
-        raise RuntimeError("model unavailable")
+        raise ConnectionError("model unavailable")
 
 
 def test_schema_is_idempotent(conn):
@@ -170,7 +172,7 @@ def test_event_fails_after_three_attempts(conn, sandbox, tmp_path):
     row = event_row(conn, event_id)
     assert row["attempts"] == 3
     assert row["finished_at"] is not None
-    assert row["error"] == "RuntimeError: model unavailable"
+    assert row["error"] == "ConnectionError: model unavailable"
     assert process_one(conn, sandbox, FailingLLM(), runs_dir=tmp_path) is None
     assert db.conversation_messages(conn, "t1") == []
 
@@ -391,7 +393,7 @@ def test_failed_turn_still_records_its_model_calls(conn, sandbox, tmp_path):
     class RaisesOnThirdCall(FakeLLM):
         def complete(self, system, messages, tools):
             if len(self.calls) == 2:
-                raise RuntimeError("connection reset")
+                raise ConnectionError("connection reset")
             return super().complete(system, messages, tools)
 
     event_id = db.enqueue(conn, "t1", "will fail")
@@ -438,7 +440,7 @@ class LifecycleSandbox(LocalSandbox):
 
         self.calls.append("wake")
         if self.fail_wake:
-            raise RuntimeError("docker daemon gone")
+            raise DockerError("docker daemon gone")
         return WakeResult(wake_ms=42, kind="started")
 
     def hibernate(self, mode=None) -> None:
@@ -478,7 +480,7 @@ def test_failed_wake_releases_event(conn, tmp_path):
     process_one(conn, lambda _conversation: sandbox, FakeLLM([]), runs_dir=tmp_path)
 
     row = event_row(conn, event_id)
-    assert (row["status"], row["error"]) == ("pending", "RuntimeError: docker daemon gone")
+    assert (row["status"], row["error"]) == ("pending", "DockerError: docker daemon gone")
     assert sandbox.calls == ["wake", "hibernate:None"]
 
 
@@ -497,7 +499,7 @@ def test_failed_turn_leaves_no_messages_and_retry_is_clean(conn, sandbox, tmp_pa
         def complete(self, system, messages, tools):
             if self.calls:
                 self.calls.append(messages)
-                raise RuntimeError("connection reset")
+                raise ConnectionError("connection reset")
             return super().complete(system, messages, tools)
 
     event_id = db.enqueue(conn, "t1", "make a file")
@@ -506,7 +508,7 @@ def test_failed_turn_leaves_no_messages_and_retry_is_clean(conn, sandbox, tmp_pa
 
     row = event_row(conn, event_id)
     assert (row["status"], row["attempts"]) == ("pending", 1)
-    assert row["error"] == "RuntimeError: connection reset"
+    assert row["error"] == "ConnectionError: connection reset"
     assert db.conversation_messages(conn, "t1") == []
     # The audit trail of the failed attempt survives.
     assert [(a["idem_key"], a["status"]) for a in db.conversation_actions(conn, "t1")] == [(f"{event_id}:1:toolu_a1", "done")]
@@ -578,3 +580,61 @@ def test_cli_enqueue_worker_once_and_show(conn, tmp_path, monkeypatch, capsys):
     assert "event total: in=10 out=5 cache_write=0 cache_read=0" in out
     assert "conversation total: in=10 out=5 cache_write=0 cache_read=0" in out
     assert "enqueue->claim: " in out and "sandbox wake: n/a" in out
+
+# Transient vs permanent errors
+REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+
+
+def status_error(cls, status: int, body: Any = None):
+    return cls(f"Error code: {status}", response=httpx2.Response(status, request=REQUEST), body=body)
+
+
+class RaisingLLM:
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+    def complete(self, system, messages, tools):
+        raise self.exc
+
+
+@pytest.mark.parametrize("exc", [
+    anthropic.APITimeoutError(request=REQUEST),
+    anthropic.APIConnectionError(request=REQUEST),
+    status_error(anthropic.RateLimitError, 429),
+    status_error(anthropic.InternalServerError, 500),
+    status_error(anthropic.OverloadedError, 529),
+    # An overloaded error sent mid-stream arrives with the stream's 200 status.
+    status_error(anthropic.APIStatusError, 200, {"type": "error", "error": {"type": "overloaded_error"}}),
+    TimeoutError("timed out"),
+    ConnectionError("connection reset"),
+    DockerError("docker daemon gone"),
+], ids=lambda e: type(e).__name__)
+def test_transient_error_is_retried(conn, sandbox, tmp_path, exc):
+    event_id = db.enqueue(conn, "t1", "hello")
+    process_one(conn, sandbox, RaisingLLM(exc), runs_dir=tmp_path)
+
+    row = event_row(conn, event_id)
+    assert (row["status"], row["attempts"], row["finished_at"]) == ("pending", 1, None)
+    assert row["error"].startswith(type(exc).__name__)
+
+    process_one(conn, sandbox, FakeLLM([text_response("ok")]), runs_dir=tmp_path)
+    assert (event_row(conn, event_id)["status"], event_row(conn, event_id)["attempts"]) == ("done", 2)
+
+
+@pytest.mark.parametrize("exc", [
+    status_error(anthropic.BadRequestError, 400, {"type": "error", "error": {
+        "type": "invalid_request_error", "message": "Invalid signature in thinking block"}}),
+    status_error(anthropic.AuthenticationError, 401),
+    status_error(anthropic.NotFoundError, 404),
+    KeyError("content"),
+], ids=lambda e: type(e).__name__)
+def test_permanent_error_fails_on_first_attempt(conn, sandbox, tmp_path, exc):
+    event_id = db.enqueue(conn, "t1", "hello")
+    process_one(conn, sandbox, RaisingLLM(exc), runs_dir=tmp_path)
+
+    row = event_row(conn, event_id)
+    assert (row["status"], row["attempts"], row["stop_reason"]) == ("failed", 1, "error")
+    assert row["finished_at"] is not None
+    assert row["error"] == f"{type(exc).__name__}: {exc}"
+    assert db.conversation_messages(conn, "t1") == []
+    assert process_one(conn, sandbox, FakeLLM([text_response("unused")]), runs_dir=tmp_path) is None

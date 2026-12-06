@@ -61,7 +61,7 @@ def test_notify_is_not_resent_when_the_turn_is_retried(conn, api, tmp_path):
     # Attempt 1 sends, then the next model call fails, so the whole turn is retried.
     llm = ScriptedLLM([
         make_response(notify_call("toolu_a1", "The page changed"), stop_reason="tool_use"),
-        RuntimeError("model unavailable"),
+        ConnectionError("model unavailable"),
         # Attempt 2: a new model call, so a new tool_use_id and slightly different text.
         make_response(notify_call("toolu_b1", "The page has changed"), stop_reason="tool_use"),
         answer(),

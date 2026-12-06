@@ -363,7 +363,7 @@ def test_retried_turn_shows_only_the_latest_attempt(client, conn, tmp_path):
     class FailsAfterTool(FakeLLM):
         def complete(self, system, messages, tools):
             if self.calls:
-                raise RuntimeError("connection reset")
+                raise ConnectionError("connection reset")
             return super().complete(system, messages, tools)
 
     sandbox = LocalSandbox(tmp_path / "ws", require_approval=False)

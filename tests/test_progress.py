@@ -300,7 +300,7 @@ def test_sandbox_wake_and_sleep_are_recorded_and_announced(conn, tmp_path):
 def test_failed_attempt_is_announced_as_retry(conn, sandbox, tmp_path):
     class Failing:
         def complete(self, system, messages, tools):
-            raise RuntimeError("model unavailable")
+            raise ConnectionError("model unavailable")
 
     with psycopg.connect(config.TEST_DATABASE_URL, autocommit=True) as listener:
         listener.execute(f"LISTEN {db.PROGRESS_CHANNEL}")
