@@ -249,6 +249,61 @@ code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
 .error-card { background: var(--bg); border: 1px solid var(--line); border-radius: 14px; padding: 28px 32px; max-width: 480px; }
 .error-card h1 { font-size: 20px; margin: 0 0 10px; }
 
+/* Activity */
+.activity-link {
+  display: block; margin: 10px 0 0; padding: 10px 12px; border-radius: 10px; text-decoration: none;
+  color: var(--text); font-weight: 600; border: 1px solid var(--line);
+}
+.activity-link .muted { font-weight: 400; font-size: 12.5px; }
+.activity-link:hover { background: var(--bg-soft); }
+.activity-link[aria-current="page"] { background: var(--blue-soft); border-color: #c9d9fb; }
+.layout.activity-mode { grid-template-columns: 260px minmax(0, 1fr); }
+.activity { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-chat); }
+.activity-body { flex: 1; overflow-y: auto; padding: 20px 28px 32px; }
+.activity-body > section { max-width: 860px; margin-bottom: 28px; }
+.activity-body h2 { font-size: 15px; font-weight: 650; margin: 0 0 10px; }
+.schedule-list, .timeline { list-style: none; margin: 0; padding: 0; }
+.schedule {
+  display: flex; gap: 14px; align-items: flex-start; justify-content: space-between;
+  background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; margin: 0 0 8px;
+}
+.schedule-main { min-width: 0; }
+.schedule-task { margin: 2px 0; overflow-wrap: anywhere; }
+.schedule-meta { color: var(--muted); font-size: 12.5px; }
+.schedule-meta a, .tl-foot a { color: var(--blue); }
+.btn-delete {
+  flex: none; height: 34px; padding: 0 14px; border-radius: 8px; cursor: pointer;
+  border: 1px solid #f5c2c2; background: var(--bg); color: var(--red); font-weight: 600;
+}
+.btn-delete:hover { background: var(--red-soft); }
+.btn-delete:disabled { opacity: .6; cursor: wait; }
+.tl-item {
+  background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; margin: 0 0 8px;
+}
+.tl-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tl-kind { font-size: 11.5px; font-weight: 700; padding: 1px 8px; border-radius: 999px; background: var(--bg-soft); border: 1px solid var(--line); }
+.tl-scheduled_run { background: var(--blue-soft); border-color: #c9d9fb; color: var(--blue); }
+.tl-notify, .tl-telegram { background: var(--green-soft); border-color: #c7e8d1; color: var(--green); }
+.tl-title { font-weight: 600; overflow-wrap: anywhere; min-width: 0; flex: 1; }
+.tl-status { font-size: 12.5px; }
+.tl-status.ok { color: var(--green); }
+.tl-status.fail { color: var(--red); }
+.tl-status.skip { color: var(--amber); }
+.tl-status.busy { color: var(--blue); }
+.tl-time { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.tl-detail { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; color: #374151; max-height: 8.5em; overflow: hidden; }
+.tl-result { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.tl-label { display: block; color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 2px; }
+.tl-foot { margin-top: 6px; color: var(--muted); font-size: 12.5px; }
+@media (max-width: 1100px) {
+  .layout.activity-mode { grid-template-columns: 240px minmax(0, 1fr); }
+}
+@media (max-width: 760px) {
+  .activity-link { grid-column: 1 / -1; margin: 0; }
+  .activity-body { padding: 14px; overflow: visible; }
+  .schedule { flex-direction: column; }
+}
+
 /* Tablet: drop the right column below the chat */
 @media (max-width: 1100px) {
   .layout { grid-template-columns: 240px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }

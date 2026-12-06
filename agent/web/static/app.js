@@ -11,6 +11,7 @@ const state = {
   sending: false,
   events: null,
   loadSeq: 0,
+  view: "chat",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -529,6 +530,16 @@ function navigate(id) {
 }
 
 function route() {
+  if (location.hash === "#/activity") {
+    showActivity(true);
+    state.currentId = null;
+    state.turns = new Map();
+    state.live = new Map();
+    renderList();
+    loadActivity().catch((err) => showError(err.message));
+    return;
+  }
+  showActivity(false);
   const m = location.hash.match(/^#\/c\/([\w-]+)$/);
   const id = m ? m[1] : null;
   if (id !== state.currentId) {
@@ -547,11 +558,98 @@ async function refreshAll() {
   try {
     await Promise.all([loadMe(), loadList()]);
     if (state.currentId) await loadConversation(state.currentId);
+    if (state.view === "activity") await loadActivity();
   } catch (err) {
     showError(err.message);
   }
 }
 
+// ---------- activity ----------
+let activityTimer = null;
+
+function scheduleActivityRefresh() {
+  if (state.view !== "activity") return;
+  clearTimeout(activityTimer);
+  activityTimer = setTimeout(() => loadActivity().catch(() => {}), 700);
+}
+
+function fmtWhen(iso) {
+  if (!iso) return "–";
+  return new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function statusClass(status) {
+  if (/^(done|sent)$/.test(status)) return "ok";
+  if (/^(failed|unknown)$/.test(status)) return "fail";
+  if (/^skipped/.test(status)) return "skip";
+  return "busy";
+}
+
+const KIND_LABEL = { scheduled_run: "Schedule", fetch: "Fetch", notify: "Notify", telegram: "Telegram" };
+
+async function loadActivity() {
+  const data = await api("/api/activity");
+  if (state.view !== "activity") return;
+  renderActivity(data);
+}
+
+function renderActivity(data) {
+  const list = $("schedule-list");
+  $("schedules-empty").hidden = data.schedules.length > 0;
+  list.replaceChildren(...data.schedules.map((s) => el("li", { class: "schedule", dataset: { testid: "schedule", id: s.id } },
+    el("div", { class: "schedule-main" },
+      el("div", { class: "schedule-when" }, el("strong", { text: `#${s.id}` }), ` · ${s.when}`),
+      el("div", { class: "schedule-task", text: s.task }),
+      el("div", { class: "schedule-meta" },
+        `Next run ${fmtWhen(s.next_due_at)} · ${plural(s.runs, "run")} so far · `,
+        el("a", { href: `#/c/${s.conversation_id}`, text: s.conversation_title || "conversation" }))),
+    el("button", {
+      type: "button", class: "btn-delete", text: "Delete", dataset: { testid: "schedule-delete" },
+      "aria-label": `Delete schedule #${s.id}`,
+      onclick: (e) => deleteSchedule(s, e.currentTarget),
+    }))));
+
+  const timeline = $("timeline");
+  $("timeline-empty").hidden = data.items.length > 0;
+  timeline.replaceChildren(...data.items.map((item) => {
+    const body = [el("div", { class: "tl-head" },
+      el("span", { class: `tl-kind tl-${item.kind}`, text: KIND_LABEL[item.kind] || item.kind }),
+      el("span", { class: "tl-title", text: item.title }),
+      el("span", { class: `tl-status ${statusClass(item.status)}`, text: item.status, dataset: { testid: "activity-status" } }),
+      el("time", { class: "tl-time", datetime: item.at, text: fmtWhen(item.at) }))];
+    if (item.detail) body.push(el("div", { class: "tl-detail", text: item.detail }));
+    if (item.result) body.push(el("div", { class: "tl-result" }, el("span", { class: "tl-label", text: "Agent's answer" }),
+      el("div", { class: "agent-text", html: renderMarkdown(item.result) })));
+    const foot = [];
+    if (item.meta) foot.push(item.meta);
+    if (item.conversation_id) foot.push(el("a", { href: `#/c/${item.conversation_id}`, text: "Open conversation" }));
+    if (foot.length) body.push(el("div", { class: "tl-foot" }, ...foot.flatMap((x, i) => (i ? [" · ", x] : [x]))));
+    return el("li", { class: "tl-item", dataset: { testid: "activity-item", kind: item.kind } }, ...body);
+  }));
+}
+
+async function deleteSchedule(s, button) {
+  if (!window.confirm(`Delete schedule #${s.id} (${s.when})?\n\n${s.task}`)) return;
+  button.disabled = true;
+  button.textContent = "Deleting…";
+  try {
+    await api(`/api/schedules/${s.id}/delete`, { method: "POST", body: "{}" });
+    await loadActivity();
+  } catch (err) {
+    button.disabled = false;
+    button.textContent = "Delete";
+    window.alert(err.message);
+  }
+}
+
+function showActivity(on) {
+  state.view = on ? "activity" : "chat";
+  $("activity").hidden = !on;
+  document.querySelector(".chat").hidden = on;
+  document.querySelector(".details").hidden = on;
+  document.querySelector(".layout").classList.toggle("activity-mode", on);
+  $("activity-link").setAttribute("aria-current", on ? "page" : "false");
+}
 // ---------- live updates ----------
 function connect() {
   if (state.events) state.events.close();
@@ -563,6 +661,7 @@ function connect() {
   source.addEventListener("resync", () => refreshAll());
   source.addEventListener("turn", (e) => {
     const t = JSON.parse(e.data);
+    scheduleActivityRefresh();
     if (t.conversation_id !== state.currentId) return;
     if (upsertTurn(t)) renderChat();
   });
@@ -570,6 +669,7 @@ function connect() {
     const c = JSON.parse(e.data);
     upsertConversation(c);
     renderList();
+    scheduleActivityRefresh();
     if (c.id === state.currentId) renderChat();
   });
   source.addEventListener("budget", (e) => renderBudget(JSON.parse(e.data)));

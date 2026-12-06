@@ -28,6 +28,7 @@
       <button type="button" class="btn-new" id="new-conversation" data-testid="new-conversation">
         <span aria-hidden="true">+</span> New conversation
       </button>
+      <a class="activity-link" id="activity-link" href="#/activity" data-testid="activity-link">Activity <span class="muted">· schedules, fetches, notifications</span></a>
       <button type="button" class="list-toggle" id="list-toggle" aria-expanded="false" aria-controls="conversation-list">
         Conversations <span id="conversation-count"></span>
       </button>
@@ -60,6 +61,25 @@
         <p class="composer-error" id="composer-error" data-testid="composer-error" role="alert" hidden></p>
         <p class="composer-note">Runs in an isolated sandbox with no internet access. Each message wakes the agent for one turn.</p>
       </form>
+    </main>
+
+    <main class="activity" id="activity" aria-label="Activity" data-testid="activity" hidden>
+      <div class="chat-header">
+        <h1>Activity</h1>
+        <div class="chips"><span class="chip chip-muted">What the agent did on its own</span></div>
+      </div>
+      <div class="activity-body">
+        <section aria-labelledby="schedules-heading">
+          <h2 id="schedules-heading">Schedules</h2>
+          <p class="muted" id="schedules-empty" hidden>No schedules. Ask the agent, for example "every hour, check … and tell me if it changed".</p>
+          <ul class="schedule-list" id="schedule-list" data-testid="schedule-list"></ul>
+        </section>
+        <section aria-labelledby="timeline-heading">
+          <h2 id="timeline-heading">Timeline <span class="muted" id="timeline-note">· last 7 days</span></h2>
+          <p class="muted" id="timeline-empty" hidden>Nothing yet. Scheduled runs, fetches and Telegram messages show up here.</p>
+          <ol class="timeline" id="timeline" data-testid="timeline"></ol>
+        </section>
+      </div>
     </main>
 
     <aside class="details" aria-label="Last turn">

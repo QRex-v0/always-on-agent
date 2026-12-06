@@ -174,6 +174,17 @@ def create_app(
             _, event_id = store.enqueue_message(conn, settings, user.email, body.message, conversation_id)
             return {"conversation": store.get_conversation(conn, conversation_id, user.email), "event_id": event_id}
 
+    @app.get("/api/activity")
+    def activity(user: User = Depends(current_user)) -> dict[str, Any]:
+        with pool.connection() as conn:
+            return {"items": store.activity(conn, user.email), "schedules": store.schedules_view(conn, user.email)}
+
+    @app.post("/api/schedules/{schedule_id}/delete", dependencies=[Depends(same_origin)])
+    def delete_schedule(schedule_id: int, user: User = Depends(current_user)) -> dict[str, Any]:
+        with pool.connection() as conn:
+            store.delete_schedule(conn, user.email, schedule_id)
+            return {"schedules": store.schedules_view(conn, user.email)}
+
     @app.get("/api/stream")
     async def stream(request: Request, user: User = Depends(current_user)) -> StreamingResponse:
         queue = hub.subscribe(user.email)

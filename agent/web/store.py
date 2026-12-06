@@ -284,3 +284,105 @@ def _ms_between(a: datetime | None, b: datetime | None) -> int | None:
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
+
+
+ACTIVITY_DAYS = 7
+ACTIVITY_LIMIT = 200
+
+
+def schedules_view(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:
+    from agent import schedules
+
+    return [
+        {
+            "id": r["id"],
+            "when": schedules.describe(r),
+            "task": r["task"],
+            "next_due_at": _iso(r["next_due_at"]),
+            "runs": int(r["runs"]),
+            "last_due_at": _iso(r["last_due_at"]),
+            "conversation_id": r["conversation_id"],
+            "conversation_title": r["conversation_title"],
+        }
+        for r in schedules.list_for(conn, email)
+    ]
+
+
+def delete_schedule(conn: psycopg.Connection, email: str, schedule_id: int) -> None:
+    from agent import schedules
+
+    if not schedules.delete(conn, email, schedule_id):
+        raise Rejected(404, "not_found", "Schedule not found.")
+
+
+def activity(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:
+    """What the agent did on its own: scheduled runs, fetches, notifications, Telegram messages. Newest first."""
+    since = f"{ACTIVITY_DAYS} days"
+    items: list[dict[str, Any]] = []
+    for r in conn.execute(
+        """SELECT r.id, r.due_at, r.status AS run_status, r.created_at, r.event_id, s.id AS schedule_id, s.task,
+                  s.conversation_id, e.status AS event_status, e.finished_at, e.stop_reason, e.error,
+                  (SELECT c.text FROM llm_calls c WHERE c.event_id = e.id AND c.attempt = e.attempts
+                      AND NOT c.reserved ORDER BY c.id DESC LIMIT 1) AS answer,
+                  (SELECT count(*) FROM action_log a WHERE a.event_id = e.id AND a.attempt = e.attempts) AS tool_calls
+             FROM schedule_runs r JOIN schedules s ON s.id = r.schedule_id
+             LEFT JOIN events e ON e.id = r.event_id
+            WHERE s.owner_email = %s AND r.created_at > now() - %s::interval
+            ORDER BY r.id DESC LIMIT %s""",
+        (email, since, ACTIVITY_LIMIT),
+    ):
+        status = {"skipped_budget": "skipped: over budget", "skipped_busy": "skipped: previous run still going"}.get(
+            r["run_status"]) or r["event_status"] or "queued"
+        items.append({
+            "kind": "scheduled_run", "at": _iso(r["created_at"]), "status": status,
+            "title": f"Scheduled run of #{r['schedule_id']}",
+            "detail": r["task"],
+            "result": (r["answer"] if r["event_status"] == "done" else None)
+                      or (r["error"] if r["event_status"] == "failed" else None),
+            "meta": f"{r['tool_calls']} tool call(s)" if r["event_id"] else None,
+            "conversation_id": r["conversation_id"], "event_id": r["event_id"],
+        })
+    for r in conn.execute(
+        """SELECT a.id, a.tool, a.args, a.status, a.result, a.created_at, a.idem_key, a.exec_ms,
+                  e.id AS event_id, e.conversation_id, e.source
+             FROM action_log a JOIN events e ON e.id = a.event_id JOIN conversations v ON v.id = e.conversation_id
+            WHERE v.owner_email = %s AND a.tool IN ('fetch', 'notify') AND a.created_at > now() - %s::interval
+              AND NOT (a.tool = 'notify' AND a.idem_key IS NULL AND a.status = 'done')
+            ORDER BY a.id DESC LIMIT %s""",
+        (email, since, ACTIVITY_LIMIT),
+    ):
+        args = r["args"] or {}
+        result = r["result"] or ""
+        if r["tool"] == "fetch":
+            head = dict(line.split(": ", 1) for line in result.split("\n\n", 1)[0].splitlines() if ": " in line)
+            title = f"Fetched {args.get('url', '')}"
+            detail = (f"HTTP {head.get('status')} · {head.get('chars', '?')} chars · sha256 {head.get('sha256_16')}"
+                      if r["status"] == "done" and "status" in head else result)
+        else:
+            title = "Notified you on Telegram"
+            detail = args.get("message", "")
+            if r["status"] == "failed":
+                detail += f"\n\nNot sent: {result}"
+        items.append({
+            "kind": r["tool"], "at": _iso(r["created_at"]),
+            "status": "running" if r["status"] == "intent" else r["status"],
+            "title": title, "detail": detail, "result": None,
+            "meta": f"from a {r['source']} turn" if r["source"] else None,
+            "conversation_id": r["conversation_id"], "event_id": r["event_id"],
+        })
+    for r in conn.execute(
+        """SELECT o.*, e.conversation_id FROM telegram_outbox o LEFT JOIN events e ON e.id = o.event_id
+            WHERE o.owner_email = %s AND o.kind IN ('answer', 'error', 'budget')
+              AND o.created_at > now() - %s::interval
+            ORDER BY o.id DESC LIMIT %s""",
+        (email, since, ACTIVITY_LIMIT),
+    ):
+        title = {"answer": "Replied on Telegram", "error": "Told you on Telegram that a turn failed",
+                 "budget": "Told you on Telegram that scheduled runs are skipped"}[r["kind"]]
+        items.append({
+            "kind": "telegram", "at": _iso(r["created_at"]), "status": r["status"],
+            "title": title, "detail": r["text"], "result": None, "meta": None,
+            "conversation_id": r["conversation_id"], "event_id": r["event_id"],
+        })
+    items.sort(key=lambda item: item["at"], reverse=True)
+    return items[:ACTIVITY_LIMIT]

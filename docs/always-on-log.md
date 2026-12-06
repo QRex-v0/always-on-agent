@@ -98,3 +98,23 @@ Times are local (PST). Newest phase last.
   loopback answer, and redirects into 169.254.169.254, into a private-resolving name, into 127.0.0.1:5432, and
   off the allowlist. Real sockets against a local server (loopback allowed only through the test's injected
   check): Host header, byte cap, 0.5 s timeout.
+
+## Phase 5: web Activity view (16:47-16:55)
+
+- `GET /api/activity` returns the user's schedules and a timeline for the last 7 days, newest first:
+  - scheduled runs, with status (done / failed / skipped: over budget / skipped: previous run still going) and the
+    agent's final answer;
+  - fetches (URL, HTTP status, chars, hash, or the refusal);
+  - notifications (the message, or why it was not sent);
+  - Telegram replies and notices.
+  Replayed notify rows (retries that did not send) are hidden.
+- `POST /api/schedules/{id}/delete` is owner-scoped and same-origin checked, like the other writes.
+- UI: an "Activity" link in the sidebar opens `#/activity`, a two-column view with schedule cards, Delete buttons
+  (with a confirm dialog), and timeline cards linking to their conversation. It refreshes from the existing SSE
+  stream (debounced), so a scheduled run that finishes while the page is open appears without a reload.
+- Tests: `tests/test_activity.py` (3): API scoping (Bob sees none of Alice's items), delete refused for another
+  user (404) and cross-origin (403), and a Playwright run of the page. That run seeds a real scheduled turn
+  through the worker (fetch + notify), opens the page, fires a second "unchanged" run while it is open (the run
+  appears live, with no new notification), deletes the schedule through the dialog, and follows
+  "Open conversation" back to the chat. Screenshots at 1024 px and 390 px (phone; no horizontal scroll) were
+  checked by eye.
