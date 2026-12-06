@@ -8,7 +8,7 @@ from agent import config, db, schedules, telegram, tools
 from agent.fetch import FetchResult
 from agent.sandbox import LocalSandbox
 from agent.worker import process_one
-from aoa_helpers import FakeTelegram, add_conversation, link_chat, reset
+from aoa_helpers import FakeTelegram, add_conversation, callback_update, link_chat, reset
 from test_loop import FakeLLM, make_response
 from test_web import ALICE, BOB, as_user, live_server, make_client  # noqa: F401 - live_server is a fixture
 
@@ -152,3 +152,41 @@ def test_unknown_deliveries_are_shown_until_resolved(live_server, page, conn, tm
     expect(page.get_by_test_id("deliveries")).to_be_hidden()
     row = conn.execute("SELECT status, resolution FROM telegram_outbox WHERE id = %s", (lost,)).fetchone()
     assert (row["status"], row["resolution"]) == ("unknown", "delivered")
+
+def test_pending_approvals_are_listed_until_answered(live_server, page, conn, tmp_path):
+    from agent import approvals
+
+    seed(conn, tmp_path)
+    event = conn.execute("SELECT * FROM events ORDER BY id LIMIT 1").fetchone()
+    conn.execute("UPDATE events SET tainted_domains = '{status.example.com}' WHERE id = %s", (event["id"],))
+    req = approvals.request_create(conn, ALICE, event, "watch the status page", cron=None, interval_minutes=30,
+                                   conversation_id=None, tainted_domains=["status.example.com"])
+    stale = approvals.request_create(conn, ALICE, event, "old request", cron=None, interval_minutes=30,
+                                     conversation_id=None, tainted_domains=[])
+    conn.execute("UPDATE schedule_requests SET expires_at = now() - interval '1 second' WHERE id = %s", (stale["id"],))
+    with make_client() as client:
+        body = client.get("/api/activity", headers=as_user(ALICE)).json()
+        assert [a["id"] for a in body["approvals"]] == [req["id"]]  # the expired one is not waiting any more
+        assert body["approvals"][0]["tainted_domains"] == ["status.example.com"]
+        assert client.get("/api/activity", headers=as_user(BOB)).json()["approvals"] == []
+
+    page.set_extra_http_headers(as_user(ALICE))
+    page.goto(live_server + "/#/activity")
+    item = page.get_by_test_id("approval")
+    expect(item).to_have_count(1)
+    expect(item).to_contain_text("Request #")
+    expect(item).to_contain_text("every 30 min")
+    expect(item).to_contain_text("watch the status page")
+    expect(item).to_contain_text("a new conversation")
+    expect(item.get_by_test_id("approval-taint")).to_contain_text(
+        "Requested in a turn that read untrusted content: status.example.com")
+    page.wait_for_function("state.events?.readyState === EventSource.OPEN")
+    page.screenshot(path=str(tmp_path / "approvals.png"))
+
+    # Rejected in Telegram while the page is open: it leaves the list and shows up in the timeline.
+    api = FakeTelegram()
+    api.updates = [callback_update(1, CHAT, f"sr:r:{req['id']}:{req['token']}")]
+    telegram.poll_once(conn, api)
+    expect(page.get_by_test_id("approvals")).to_be_hidden()
+    expect(page.locator('[data-kind="approval"]').first).to_contain_text(f"Request #{req['id']}")
+    expect(page.locator('[data-kind="approval"]').first).to_contain_text("rejected")

@@ -315,6 +315,26 @@ def delete_schedule(conn: psycopg.Connection, email: str, schedule_id: int) -> N
         raise Rejected(404, "not_found", "Schedule not found.")
 
 
+def pending_approvals(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:
+    """Schedule change requests waiting for the owner's answer in Telegram (the web view cannot approve)."""
+    from agent import schedules
+
+    return [
+        {"id": r["id"], "action": r["action"], "when": schedules.describe(r), "task": r["task"],
+         "schedule_id": r["schedule_id"], "conversation_id": r["conversation_id"],
+         "conversation_title": r["conversation_title"], "tainted_domains": list(r["tainted_domains"]),
+         "requested_in": r["requested_in"], "created_at": _iso(r["created_at"]), "expires_at": _iso(r["expires_at"])}
+        for r in conn.execute(
+            """SELECT q.*, v.title AS conversation_title, e.conversation_id AS requested_in
+                 FROM schedule_requests q LEFT JOIN conversations v ON v.id = q.conversation_id
+                 LEFT JOIN events e ON e.id = q.event_id
+                WHERE q.owner_email = %s AND q.status = 'pending' AND q.expires_at > now()
+                ORDER BY q.id DESC""",
+            (email,),
+        )
+    ]
+
+
 DELIVERY_RESOLUTIONS = ("delivered", "not_delivered")
 
 
@@ -345,7 +365,10 @@ def resolve_delivery(conn: psycopg.Connection, email: str, outbox_id: int, resol
 
 
 def activity(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:
-    """What the agent did on its own: scheduled runs, fetches, notifications, Telegram messages. Newest first."""
+    """What the agent did on its own: scheduled runs, fetches, notifications, Telegram messages, and answered
+    schedule change requests. Newest first."""
+    from agent import schedules
+
     since = f"{ACTIVITY_DAYS} days"
     items: list[dict[str, Any]] = []
     for r in conn.execute(
@@ -418,6 +441,21 @@ def activity(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:
             "kind": "telegram", "at": _iso(r["created_at"]), "status": r["status"],
             "title": title, "detail": r["text"], "result": None, "meta": None,
             "conversation_id": r["conversation_id"], "event_id": r["event_id"],
+        })
+    for r in conn.execute(
+        """SELECT q.*, e.conversation_id AS requested_in FROM schedule_requests q LEFT JOIN events e ON e.id = q.event_id
+            WHERE q.owner_email = %s AND q.status <> 'pending' AND q.decided_at > now() - %s::interval
+            ORDER BY q.id DESC LIMIT %s""",
+        (email, since, ACTIVITY_LIMIT),
+    ):
+        what = (f"create a schedule ({schedules.describe(r)})" if r["action"] == "create"
+                else f"delete schedule #{r['schedule_id']}")
+        items.append({
+            "kind": "approval", "at": _iso(r["decided_at"]), "status": r["status"],
+            "title": f"Request #{r['id']} to {what}",
+            "detail": f"Task: {r['task']}\n\n{r['result'] or ''}".strip(), "result": None,
+            "meta": ("read untrusted content: " + ", ".join(r["tainted_domains"])) if r["tainted_domains"] else None,
+            "conversation_id": r["requested_in"], "event_id": r["event_id"],
         })
     items.sort(key=lambda item: item["at"], reverse=True)
     return items[:ACTIVITY_LIMIT]

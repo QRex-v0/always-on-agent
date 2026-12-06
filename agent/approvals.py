@@ -16,7 +16,7 @@ from typing import Any
 
 import psycopg
 
-from agent import budget, schedules, telegram
+from agent import budget, db, schedules, telegram
 
 APPROVAL_TTL_H = 24
 MAX_PENDING_PER_USER = 5
@@ -197,6 +197,9 @@ def _decide(conn: psycopg.Connection, row: dict[str, Any], status: str, result: 
                   schedule_id = COALESCE(%s, schedule_id) WHERE id = %s""",
         (status, result[:500], schedule_id, row["id"]),
     )
+    asked = conn.execute("SELECT conversation_id FROM events WHERE id = %s", (row["event_id"],)).fetchone()
+    if asked:
+        db.notify_progress(conn, asked["conversation_id"], None, "schedule")  # refreshes an open Activity view
 
 
 def _tell(conn: psycopg.Connection, row: dict[str, Any], text: str) -> None:

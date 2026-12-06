@@ -277,6 +277,9 @@ code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
 }
 .btn-delete:hover { background: var(--red-soft); }
 .btn-delete:disabled { opacity: .6; cursor: wait; }
+.pending { border-color: #c9d9fb; }
+.taint { margin-top: 4px; color: var(--amber); font-size: 12.5px; font-weight: 600; }
+.tl-approval { background: var(--bg-soft); }
 .check { border-color: #f3d9a4; background: #fffbf0; }
 .check-actions { display: flex; gap: 6px; flex: none; }
 .btn-plain {

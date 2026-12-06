@@ -579,13 +579,13 @@ function fmtWhen(iso) {
 }
 
 function statusClass(status) {
-  if (/^(done|sent)$/.test(status)) return "ok";
+  if (/^(done|sent|approved)$/.test(status)) return "ok";
   if (/^(failed|unknown)$/.test(status)) return "fail";
-  if (/^skipped/.test(status)) return "skip";
+  if (/^(skipped|rejected|expired)/.test(status)) return "skip";
   return "busy";
 }
 
-const KIND_LABEL = { scheduled_run: "Schedule", fetch: "Fetch", notify: "Notify", telegram: "Telegram" };
+const KIND_LABEL = { scheduled_run: "Schedule", fetch: "Fetch", notify: "Notify", telegram: "Telegram", approval: "Approval" };
 
 async function loadActivity() {
   const data = await api("/api/activity");
@@ -595,6 +595,7 @@ async function loadActivity() {
 
 function renderActivity(data) {
   renderDeliveries(data.deliveries || []);
+  renderApprovals(data.approvals || []);
   const list = $("schedule-list");
   $("schedules-empty").hidden = data.schedules.length > 0;
   list.replaceChildren(...data.schedules.map((s) => el("li", { class: "schedule", dataset: { testid: "schedule", id: s.id } },
@@ -626,6 +627,27 @@ function renderActivity(data) {
     if (item.conversation_id) foot.push(el("a", { href: `#/c/${item.conversation_id}`, text: "Open conversation" }));
     if (foot.length) body.push(el("div", { class: "tl-foot" }, ...foot.flatMap((x, i) => (i ? [" · ", x] : [x]))));
     return el("li", { class: "tl-item", dataset: { testid: "activity-item", kind: item.kind } }, ...body);
+  }));
+}
+
+function renderApprovals(approvals) {
+  $("approvals-section").hidden = approvals.length === 0;
+  $("approval-list").replaceChildren(...approvals.map((a) => {
+    const what = a.action === "create" ? `Create · ${a.when}` : `Delete schedule #${a.schedule_id} · ${a.when}`;
+    const meta = [`Expires ${fmtWhen(a.expires_at)} · runs in `,
+      a.conversation_id ? el("a", { href: `#/c/${a.conversation_id}`, text: a.conversation_title || "conversation" })
+        : "a new conversation"];
+    if (a.requested_in) meta.push(" · ", el("a", { href: `#/c/${a.requested_in}`, text: "asked in this conversation" }));
+    const main = [
+      el("div", { class: "schedule-when" }, el("strong", { text: `Request #${a.id}` }), ` · ${what}`),
+      el("div", { class: "schedule-task", text: a.task }),
+      el("div", { class: "schedule-meta" }, ...meta)];
+    if (a.tainted_domains.length) {
+      main.push(el("div", { class: "taint", dataset: { testid: "approval-taint" },
+        text: `Requested in a turn that read untrusted content: ${a.tainted_domains.join(", ")}` }));
+    }
+    return el("li", { class: "schedule pending", dataset: { testid: "approval", id: a.id } },
+      el("div", { class: "schedule-main" }, ...main));
   }));
 }
 

@@ -275,3 +275,14 @@ an unknown delivery in the page, and checks that another user gets 404 and a bad
   needs in the task.
 - Test: `test_scheduled_run_is_told_what_it_can_see` covers a schedule in another conversation, one in the creating
   conversation, and an ordinary turn (no note).
+
+## Phase 11: pending approvals in the Activity view (19:55)
+
+- "Waiting for your approval" lists pending, unexpired requests: create or delete, interval, task, target
+  conversation (or "a new conversation"), expiry, a link to the conversation that asked, and the untrusted-content
+  warning with its domains. It is view-only. Approving stays in the linked Telegram chat, as required.
+- Answered requests (approved, rejected, expired, failed) move to the timeline as "Approval" items. A decision
+  sends a progress notification, so an open page updates without a reload.
+- Tests: a new Playwright test shows a pending request with its taint, leaves out an expired one, scopes the list
+  to its owner, and checks that the list empties live and the timeline gains the rejection after a Reject press.
+  Screenshot: `docs/img/always-on-approvals.png`.

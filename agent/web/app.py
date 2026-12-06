@@ -182,7 +182,8 @@ def create_app(
     def activity(user: User = Depends(current_user)) -> dict[str, Any]:
         with pool.connection() as conn:
             return {"items": store.activity(conn, user.email), "schedules": store.schedules_view(conn, user.email),
-                    "deliveries": store.unresolved_deliveries(conn, user.email)}
+                    "deliveries": store.unresolved_deliveries(conn, user.email),
+                    "approvals": store.pending_approvals(conn, user.email)}
 
     @app.post("/api/deliveries/{outbox_id}/resolve", dependencies=[Depends(same_origin)])
     def resolve_delivery(outbox_id: int, body: ResolutionIn, user: User = Depends(current_user)) -> dict[str, Any]:
