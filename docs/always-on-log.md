@@ -51,3 +51,27 @@ Times are local (PST). Newest phase last.
 - Rate limit: at most `NOTIFY_PER_HOUR` (10) per user across all their conversations. The count and the send run
   under a per-user advisory lock, and the row is marked `done` inside that lock.
 - Tests: `tests/test_telegram.py` (7), `tests/test_notify.py` (5). Full suite without Firecracker: 151 passed.
+
+## Phase 3: schedules (16:36-16:41)
+
+- `agent/schedules.py`: a 5-field cron parser (numbers, names, ranges, steps, lists; standard day-of-month OR
+  day-of-week rule) and fixed intervals. `create` enforces exactly one of cron/interval, a minimum of 15 min
+  (5 min when `AGENT_DEV_MODE=1`), checked for cron as the shortest gap over the next 8 days, and at most 10
+  live schedules per user. The count runs under a per-user advisory lock (a test with 4 threads x 5 creates ends
+  with exactly 10).
+- `tick`: `SELECT ... FOR UPDATE SKIP LOCKED` on due rows, then `INSERT INTO schedule_runs ... ON CONFLICT
+  (schedule_id, due_at) DO NOTHING`. Only the inserting worker enqueues. Missed due times fire once, then
+  `next_due_at` jumps to the first slot after now, in phase. A due time whose previous run is still open is
+  recorded as `skipped_busy`.
+- Over budget: the run is recorded as `skipped_budget`, and a `budget_notices (owner, day)` row makes the Telegram
+  notice go out once per user per budget day. A scheduled turn that runs out of budget mid-turn uses the same
+  notice.
+- Scheduled payloads say the answer is not sent; only `notify` reaches the user. The worker sends answers only for
+  events with `reply_chat_id` (Telegram messages).
+- Tools: `schedule_create` (default `conversation='new'`, a dedicated conversation, so the check's history does not
+  grow the Telegram chat's context), `schedule_list`, `schedule_delete`. Create and delete are `external`
+  (at most once per turn position), like notify.
+- Every `agent worker --loop` process starts a scheduler thread (tick every 20 s).
+- Tests: `tests/test_schedules.py` (21). Exactly-once: 30 due schedules, 2 threads with their own connections
+  ticking 3 at a time behind a barrier; result 30 runs, 30 events, both threads fired some. A second test runs
+  the real `run_scheduler` loop twice. Each was run 3 times.
