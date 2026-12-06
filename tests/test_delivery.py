@@ -149,16 +149,18 @@ def test_model_cannot_change_a_policy(conn, api, tmp_path, monkeypatch):
         delivery.POLICIES["notify"] = delivery.AT_MOST_ONCE  # type: ignore[index]
 
 
-@pytest.mark.parametrize(("error", "ambiguous"), [
-    (TimeoutError("The read operation timed out"), True),            # sent, no reply
-    (ConnectionResetError("reset by peer"), True),
-    (urllib.error.URLError(TimeoutError("timed out")), True),         # may have been sent
-    (urllib.error.URLError(ConnectionRefusedError("refused")), False),  # never reached Telegram
-    (urllib.error.URLError(socket.gaierror("no DNS")), False),
-    (urllib.error.HTTPError("u", 400, "Bad Request", {}, None), False),
-    (urllib.error.HTTPError("u", 502, "Bad Gateway", {}, None), True),
+@pytest.mark.parametrize(("error", "ambiguous", "permanent"), [
+    (TimeoutError("The read operation timed out"), True, False),            # sent, no reply
+    (ConnectionResetError("reset by peer"), True, False),
+    (urllib.error.URLError(TimeoutError("timed out")), True, False),         # may have been sent
+    (urllib.error.URLError(ConnectionRefusedError("refused")), False, False),  # never reached Telegram
+    (urllib.error.URLError(socket.gaierror("no DNS")), False, False),
+    (urllib.error.HTTPError("u", 400, "Bad Request", {}, None), False, True),  # e.g. chat not found
+    (urllib.error.HTTPError("u", 403, "Forbidden", {}, None), False, True),    # bot blocked by the user
+    (urllib.error.HTTPError("u", 429, "Too Many Requests", {}, None), False, False),
+    (urllib.error.HTTPError("u", 502, "Bad Gateway", {}, None), True, False),
 ])
-def test_send_errors_are_classified(monkeypatch, error, ambiguous):
+def test_send_errors_are_classified(monkeypatch, error, ambiguous, permanent):
     def fail(*args, **kwargs):
         raise error
 
@@ -166,4 +168,5 @@ def test_send_errors_are_classified(monkeypatch, error, ambiguous):
     with pytest.raises(telegram.TelegramError) as caught:
         telegram.TelegramClient("t0ken").call("sendMessage", {"chat_id": 1, "text": "x"})
     assert caught.value.ambiguous is ambiguous
+    assert caught.value.permanent is permanent
     assert "t0ken" not in str(caught.value)

@@ -46,11 +46,19 @@ _POLLER_LOCK = 0x616F6103
 
 class TelegramError(RuntimeError):
     """ambiguous: the request may have reached Telegram (timeout, reset, HTTP 5xx, unreadable reply),
-    so a sendMessage may have been delivered. False: Telegram certainly did not act on it."""
+    so a sendMessage may have been delivered. False: Telegram certainly did not act on it.
 
-    def __init__(self, message: str, *, ambiguous: bool = False) -> None:
+    permanent: Telegram refused the request in a way that sending it again cannot fix (HTTP 4xx other
+    than 429, such as 400 chat not found or 403 bot blocked by the user)."""
+
+    def __init__(self, message: str, *, ambiguous: bool = False, permanent: bool = False) -> None:
         super().__init__(message)
         self.ambiguous = ambiguous
+        self.permanent = permanent
+
+
+def _is_permanent_status(code: Any) -> bool:
+    return isinstance(code, int) and 400 <= code < 500 and code != 429
 
 
 class TelegramAPI(Protocol):
@@ -79,7 +87,8 @@ class TelegramClient:
                 detail = json.loads(exc.read()).get("description", "")
             except (ValueError, OSError):
                 detail = ""
-            raise TelegramError(f"{method}: HTTP {exc.code} {detail}".strip(), ambiguous=exc.code >= 500) from None
+            raise TelegramError(f"{method}: HTTP {exc.code} {detail}".strip(), ambiguous=exc.code >= 500,
+                                permanent=_is_permanent_status(exc.code)) from None
         except urllib.error.URLError as exc:
             # Raised while connecting or sending. Refused, unresolvable and TLS failures never reached the API.
             sure = isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror, ssl.SSLError))
@@ -88,7 +97,8 @@ class TelegramClient:
             # Raised while waiting for or reading the reply: the request was sent.
             raise TelegramError(f"{method}: {type(exc).__name__}: {exc}", ambiguous=True) from None
         if not body.get("ok"):
-            raise TelegramError(f"{method}: {body.get('description', 'not ok')}")
+            raise TelegramError(f"{method}: {body.get('description', 'not ok')}",
+                                permanent=_is_permanent_status(body.get("error_code")))
         return body["result"]
 
 
@@ -183,7 +193,10 @@ def deliver_pending(conn: psycopg.Connection, api: TelegramAPI, *, only_id: int 
             send_now(api, row["chat_id"], delivery.visible_text(row), row["reply_markup"])
         except TelegramError as exc:
             again = 0
-            if not exc.ambiguous:
+            error = f"not retried (permanent): {exc}" if exc.permanent else str(exc)
+            if exc.permanent:
+                status = "failed"
+            elif not exc.ambiguous:
                 status = "pending" if row["attempts"] < SEND_ATTEMPTS else "failed"
             elif row["policy"] == delivery.AT_LEAST_ONCE and row["ambiguous_retries"] < delivery.AMBIGUOUS_RETRIES:
                 status, again = "pending", 1
@@ -192,7 +205,7 @@ def deliver_pending(conn: psycopg.Connection, api: TelegramAPI, *, only_id: int 
             conn.execute(
                 """UPDATE telegram_outbox SET status = %s, error = %s, ambiguous_retries = ambiguous_retries + %s
                     WHERE id = %s""",
-                (status, str(exc)[:500], again, row["id"]),
+                (status, error[:500], again, row["id"]),
             )
             log.warning("telegram outbox %s: %s (%s, %s)", row["id"], exc, status, row["policy"])
             if only_id is not None:

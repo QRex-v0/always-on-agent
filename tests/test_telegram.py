@@ -119,6 +119,35 @@ def test_interrupted_send_is_not_repeated(conn, api):
     assert outbox(conn)[0]["status"] == "unknown"
 
 
+def test_permanent_send_error_stops_at_once(conn, api):
+    link_chat(conn, CHAT, ALICE)
+    telegram.queue_message(conn, CHAT, "hi", kind="info", owner_email=ALICE)
+    api.fail_with = telegram.TelegramError("sendMessage: HTTP 403 Forbidden: bot was blocked by the user",
+                                           permanent=True)
+    assert telegram.deliver_pending(conn, api) == 0
+    (row,) = outbox(conn)
+    assert (row["status"], row["attempts"]) == ("failed", 1)
+    assert row["error"] == "not retried (permanent): sendMessage: HTTP 403 Forbidden: bot was blocked by the user"
+
+    api.fail_with = None
+    conn.execute("UPDATE telegram_outbox SET claimed_at = now() - interval '1 hour'")
+    telegram.deliver_pending(conn, api)
+    assert api.sent == [] and outbox(conn)[0]["attempts"] == 1
+
+
+def test_transient_send_error_is_retried(conn, api):
+    link_chat(conn, CHAT, ALICE)
+    telegram.queue_message(conn, CHAT, "hi", kind="info", owner_email=ALICE)
+    api.fail_with = telegram.TelegramError("sendMessage: HTTP 429 Too Many Requests: retry after 5")
+    telegram.deliver_pending(conn, api)
+    assert (outbox(conn)[0]["status"], outbox(conn)[0]["attempts"]) == ("pending", 1)
+
+    api.fail_with = None
+    conn.execute("UPDATE telegram_outbox SET claimed_at = now() - interval '1 hour'")
+    assert telegram.deliver_pending(conn, api) == 1
+    assert api.texts(CHAT) == ["hi"] and outbox(conn)[0]["status"] == "sent"
+
+
 def test_messages_over_budget_are_answered_without_a_turn(conn, api, monkeypatch):
     link_chat(conn, CHAT, ALICE)
     monkeypatch.setattr(config, "USER_DAILY_BUDGET_USD", 0.0)
