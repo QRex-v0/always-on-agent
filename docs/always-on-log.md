@@ -315,7 +315,7 @@ an unknown delivery in the page, and checks that another user gets 404 and a bad
   15:48 process logged the same error. The launchd service has no Cloudflare Access settings yet.
 - Worker: logged "startup: processed 0 event(s)" and is polling. Logs are in `~/Library/Logs/AlwaysOnAgent/`.
 
-## Phase 14: transient vs permanent errors (20:10-20:25)
+## Phase 14: transient vs permanent errors (worker 20:25, Telegram sender 21:20)
 
 - Worker (`48d76b8`): `worker.is_transient` decides whether a failed turn is retried. Transient errors are
   timeouts, connection errors, 429, 5xx, 529 overloaded (also when sent mid-stream with status 200; the body names
