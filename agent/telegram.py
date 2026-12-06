@@ -6,13 +6,16 @@
 - Buttons on approval messages arrive as callback queries (agent.approvals).
 - A message from a linked chat enqueues an event (source='telegram', reply_chat_id=chat).
   The worker writes the final answer to telegram_outbox in the transaction that completes
-  the turn; the row is then sent at most once (a crash mid-send leaves it 'unknown').
+  the turn. What happens when a send's outcome is unknown depends on the row's delivery policy
+  (agent.delivery): at_most_once rows become 'unknown', at_least_once rows are sent once more.
 """
 
 import hashlib
 import json
 import logging
 import secrets
+import socket
+import ssl
 import threading
 import urllib.error
 import urllib.request
@@ -21,7 +24,7 @@ from typing import Any, Protocol
 import psycopg
 from psycopg.types.json import Jsonb
 
-from agent import budget, config, db
+from agent import budget, config, db, delivery
 from agent.fetch import tls_context
 
 log = logging.getLogger(__name__)
@@ -31,7 +34,7 @@ POLL_TIMEOUT_S = 25
 CODE_TTL_MIN = 10
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LENGTH = 8
-MAX_TEXT = 4000  # Telegram's limit is 4096 characters per message
+MAX_TEXT = 4000  # Telegram's limit is 4096 characters per message, minus room for the "#<id> " prefix
 SEND_ATTEMPTS = 10
 RETRY_STEP_S = 30  # wait 30 s after the first failed send, 60 s after the second, ...
 STALE_SENDING_S = 120
@@ -40,7 +43,12 @@ _POLLER_LOCK = 0x616F6103
 
 
 class TelegramError(RuntimeError):
-    pass
+    """ambiguous: the request may have reached Telegram (timeout, reset, HTTP 5xx, unreadable reply),
+    so a sendMessage may have been delivered. False: Telegram certainly did not act on it."""
+
+    def __init__(self, message: str, *, ambiguous: bool = False) -> None:
+        super().__init__(message)
+        self.ambiguous = ambiguous
 
 
 class TelegramAPI(Protocol):
@@ -69,10 +77,14 @@ class TelegramClient:
                 detail = json.loads(exc.read()).get("description", "")
             except (ValueError, OSError):
                 detail = ""
-            raise TelegramError(f"{method}: HTTP {exc.code} {detail}".strip()) from None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            reason = getattr(exc, "reason", exc)
-            raise TelegramError(f"{method}: {type(exc).__name__}: {reason}") from None
+            raise TelegramError(f"{method}: HTTP {exc.code} {detail}".strip(), ambiguous=exc.code >= 500) from None
+        except urllib.error.URLError as exc:
+            # Raised while connecting or sending. Refused, unresolvable and TLS failures never reached the API.
+            sure = isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror, ssl.SSLError))
+            raise TelegramError(f"{method}: URLError: {exc.reason}", ambiguous=not sure) from None
+        except (OSError, ValueError) as exc:
+            # Raised while waiting for or reading the reply: the request was sent.
+            raise TelegramError(f"{method}: {type(exc).__name__}: {exc}", ambiguous=True) from None
         if not body.get("ok"):
             raise TelegramError(f"{method}: {body.get('description', 'not ok')}")
         return body["result"]
@@ -114,10 +126,10 @@ def queue_message(
 ) -> int | None:
     """Add a message to the outbox. Returns its id, or None if idem_key was already queued."""
     row = conn.execute(
-        """INSERT INTO telegram_outbox (chat_id, owner_email, kind, text, event_id, idem_key, reply_markup)
-           VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (idem_key) DO NOTHING RETURNING id""",
+        """INSERT INTO telegram_outbox (chat_id, owner_email, kind, text, event_id, idem_key, reply_markup, policy)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (idem_key) DO NOTHING RETURNING id""",
         (chat_id, owner_email, kind, _clip(text), event_id, idem_key,
-         Jsonb(reply_markup) if reply_markup is not None else None),
+         Jsonb(reply_markup) if reply_markup is not None else None, delivery.policy_for(kind)),
     ).fetchone()
     return row["id"] if row else None
 
@@ -137,6 +149,14 @@ def send_now(api: TelegramAPI, chat_id: int, text: str, reply_markup: dict[str, 
 def deliver_pending(conn: psycopg.Connection, api: TelegramAPI, *, only_id: int | None = None, limit: int = 20) -> int:
     """Send queued outbox rows. Returns how many were sent."""
     with conn.transaction():
+        # A sender that died mid-send: an ambiguous outcome, handled by each row's policy.
+        conn.execute(
+            """UPDATE telegram_outbox SET status = 'pending', ambiguous_retries = ambiguous_retries + 1,
+                      error = 'interrupted while sending; sending once more (at_least_once)'
+                WHERE status = 'sending' AND claimed_at < now() - make_interval(secs => %s)
+                  AND policy = %s AND ambiguous_retries < %s""",
+            (STALE_SENDING_S, delivery.AT_LEAST_ONCE, delivery.AMBIGUOUS_RETRIES),
+        )
         conn.execute(
             """UPDATE telegram_outbox SET status = 'unknown', error = 'interrupted while sending; not resent'
                 WHERE status = 'sending' AND claimed_at < now() - make_interval(secs => %s)""",
@@ -158,13 +178,21 @@ def deliver_pending(conn: psycopg.Connection, api: TelegramAPI, *, only_id: int 
         if row is None:
             break
         try:
-            send_now(api, row["chat_id"], row["text"], row["reply_markup"])
+            send_now(api, row["chat_id"], delivery.visible_text(row), row["reply_markup"])
         except TelegramError as exc:
-            status = "pending" if row["attempts"] < SEND_ATTEMPTS else "failed"
+            again = 0
+            if not exc.ambiguous:
+                status = "pending" if row["attempts"] < SEND_ATTEMPTS else "failed"
+            elif row["policy"] == delivery.AT_LEAST_ONCE and row["ambiguous_retries"] < delivery.AMBIGUOUS_RETRIES:
+                status, again = "pending", 1
+            else:
+                status = "unknown"
             conn.execute(
-                "UPDATE telegram_outbox SET status = %s, error = %s WHERE id = %s", (status, str(exc)[:500], row["id"])
+                """UPDATE telegram_outbox SET status = %s, error = %s, ambiguous_retries = ambiguous_retries + %s
+                    WHERE id = %s""",
+                (status, str(exc)[:500], again, row["id"]),
             )
-            log.warning("telegram outbox %s: %s (%s)", row["id"], exc, status)
+            log.warning("telegram outbox %s: %s (%s, %s)", row["id"], exc, status, row["policy"])
             if only_id is not None:
                 break
             continue

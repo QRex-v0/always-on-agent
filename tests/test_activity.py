@@ -4,7 +4,7 @@ import pytest
 from anthropic.types import TextBlock, ToolUseBlock
 from playwright.sync_api import expect
 
-from agent import config, db, schedules, tools
+from agent import config, db, schedules, telegram, tools
 from agent.fetch import FetchResult
 from agent.sandbox import LocalSandbox
 from agent.worker import process_one
@@ -62,7 +62,7 @@ def seed(conn, tmp_path):
                              interval_minutes=15)
     bob = schedules.create(conn, BOB, "w-bob", "bob's private task", interval_minutes=30)
     api = scheduled_turn(conn, tmp_path, notify="Status page changed: now degraded")
-    assert api.texts() == ["Status page changed: now degraded"]
+    assert api.texts() == ["#1 Status page changed: now degraded"]
     return alice, bob
 
 
@@ -130,3 +130,25 @@ def test_activity_page_shows_runs_live_and_deletes_schedules(live_server, page, 
     expect(page.get_by_test_id("activity")).to_be_hidden()
     expect(page.get_by_test_id("turn")).to_have_count(2)
     page.screenshot(path=str(tmp_path / "chat.png"))
+
+def test_unknown_deliveries_are_shown_until_resolved(live_server, page, conn, tmp_path):
+    seed(conn, tmp_path)
+    lost = telegram.queue_message(conn, CHAT, "Your answer: 42", kind="answer", owner_email=ALICE)
+    conn.execute("UPDATE telegram_outbox SET status = 'unknown', error = 'sendMessage: TimeoutError' WHERE id = %s",
+                 (lost,))
+    with make_client() as client:
+        assert client.post(f"/api/deliveries/{lost}/resolve", json={"resolution": "delivered"},
+                           headers=as_user(BOB)).status_code == 404
+        assert client.post(f"/api/deliveries/{lost}/resolve", json={"resolution": "resend"},
+                           headers=as_user(ALICE)).status_code == 422
+    page.set_extra_http_headers(as_user(ALICE))
+    page.goto(live_server + "/#/activity")
+    item = page.get_by_test_id("delivery")
+    expect(item).to_have_count(1)
+    expect(item).to_contain_text("Your answer: 42")
+    expect(item).to_contain_text("TimeoutError")
+    page.screenshot(path=str(tmp_path / "check.png"))
+    item.get_by_test_id("delivery-arrived").click()
+    expect(page.get_by_test_id("deliveries")).to_be_hidden()
+    row = conn.execute("SELECT status, resolution FROM telegram_outbox WHERE id = %s", (lost,)).fetchone()
+    assert (row["status"], row["resolution"]) == ("unknown", "delivered")

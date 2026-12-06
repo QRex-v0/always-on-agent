@@ -214,3 +214,12 @@ CREATE TABLE IF NOT EXISTS schedule_requests (
 );
 
 CREATE INDEX IF NOT EXISTS schedule_requests_pending_idx ON schedule_requests (owner_email) WHERE status = 'pending';
+
+-- Delivery policy of each outbox row (agent.delivery), fixed when the row is queued.
+ALTER TABLE telegram_outbox ADD COLUMN IF NOT EXISTS policy TEXT NOT NULL DEFAULT 'at_most_once';
+ALTER TABLE telegram_outbox ADD COLUMN IF NOT EXISTS ambiguous_retries INT NOT NULL DEFAULT 0;
+-- The owner's answer for an 'unknown' row: delivered | not_delivered.
+ALTER TABLE telegram_outbox ADD COLUMN IF NOT EXISTS resolution TEXT;
+ALTER TABLE telegram_outbox ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS telegram_outbox_unknown_idx ON telegram_outbox (owner_email) WHERE status = 'unknown';
+CREATE INDEX IF NOT EXISTS telegram_outbox_kind_idx ON telegram_outbox (owner_email, kind, created_at);

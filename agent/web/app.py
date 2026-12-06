@@ -45,6 +45,10 @@ class MessageIn(BaseModel):
     message: str
 
 
+class ResolutionIn(BaseModel):
+    resolution: str
+
+
 def create_app(
     settings: WebSettings | None = None,
     *,
@@ -177,7 +181,14 @@ def create_app(
     @app.get("/api/activity")
     def activity(user: User = Depends(current_user)) -> dict[str, Any]:
         with pool.connection() as conn:
-            return {"items": store.activity(conn, user.email), "schedules": store.schedules_view(conn, user.email)}
+            return {"items": store.activity(conn, user.email), "schedules": store.schedules_view(conn, user.email),
+                    "deliveries": store.unresolved_deliveries(conn, user.email)}
+
+    @app.post("/api/deliveries/{outbox_id}/resolve", dependencies=[Depends(same_origin)])
+    def resolve_delivery(outbox_id: int, body: ResolutionIn, user: User = Depends(current_user)) -> dict[str, Any]:
+        with pool.connection() as conn:
+            store.resolve_delivery(conn, user.email, outbox_id, body.resolution)
+            return {"deliveries": store.unresolved_deliveries(conn, user.email)}
 
     @app.post("/api/schedules/{schedule_id}/delete", dependencies=[Depends(same_origin)])
     def delete_schedule(schedule_id: int, user: User = Depends(current_user)) -> dict[str, Any]:

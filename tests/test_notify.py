@@ -1,9 +1,9 @@
-"""notify: an external action, sent at most once per turn even across retries, rate limited per user."""
+"""notify: queued once per turn even across retries, rate limited per user. Delivery policy: test_delivery."""
 
 import pytest
 from anthropic.types import TextBlock, ToolUseBlock
 
-from agent import config, db
+from agent import config, db, telegram
 from agent.sandbox import LocalSandbox
 from agent.worker import process_one
 from aoa_helpers import FakeTelegram, add_conversation, link_chat, reset
@@ -70,7 +70,7 @@ def test_notify_is_not_resent_when_the_turn_is_retried(conn, api, tmp_path):
     assert conn.execute("SELECT status FROM events WHERE id = %s", (event_id,)).fetchone()["status"] == "pending"
     run_turn(conn, llm, api, tmp_path)
 
-    assert api.texts() == ["The page changed"]
+    assert api.texts() == ["#1 The page changed"]
     first, replay = notify_rows(conn)
     assert (first["kind"], first["status"], first["idem_key"], first["attempt"]) == (
         "external", "done", f"notify:{event_id}:1", 1)
@@ -91,26 +91,31 @@ def test_notify_interrupted_mid_send_is_not_retried(conn, api, tmp_path):
     api.fail_with = None
     llm = ScriptedLLM([make_response(notify_call("toolu_b1", "hi"), stop_reason="tool_use"), answer()])
     run_turn(conn, llm, api, tmp_path)
-    assert api.sent == []
+    assert api.sent == []  # the retried turn does not send it
     assert "may or may not have happened" in notify_rows(conn)[1]["result"]
     assert conn.execute("SELECT status FROM events WHERE id = %s", (event_id,)).fetchone()["status"] == "done"
+    # The outbox row left in 'sending' is notify's at_least_once case: sent once more, with its id.
+    conn.execute("UPDATE telegram_outbox SET claimed_at = now() - interval '1 hour'")
+    telegram.deliver_pending(conn, api)
+    telegram.deliver_pending(conn, api)
+    assert api.texts() == ["#1 hi"]
 
 
-def test_failed_send_can_be_retried(conn, api, tmp_path):
+def test_definite_send_failure_is_retried_by_the_outbox(conn, api, tmp_path):
     from agent.telegram import TelegramError
 
     conversation_id = link_chat(conn, CHAT, ALICE)
-    db.enqueue(conn, conversation_id, "notify me")
-    api.fail_with = TelegramError("sendMessage: HTTP 502")
-    llm = ScriptedLLM([make_response(notify_call("toolu_a1", "hi"), stop_reason="tool_use"),
-                       RuntimeError("model unavailable")])
-    run_turn(conn, llm, api, tmp_path)
-    assert notify_rows(conn)[0]["status"] == "failed"
-    api.fail_with = None
-    run_turn(conn, ScriptedLLM([make_response(notify_call("toolu_b1", "hi"), stop_reason="tool_use"), answer()]),
+    event_id = db.enqueue(conn, conversation_id, "notify me")
+    api.fail_with = TelegramError("sendMessage: HTTP 429 Too Many Requests")  # Telegram refused it: not delivered
+    run_turn(conn, ScriptedLLM([make_response(notify_call("toolu_a1", "hi"), stop_reason="tool_use"), answer()]),
              api, tmp_path)
-    assert api.texts() == ["hi"]
-
+    assert "will be sent again" in notify_rows(conn)[0]["result"]
+    api.fail_with = None
+    conn.execute("UPDATE telegram_outbox SET claimed_at = now() - interval '1 minute'")
+    telegram.deliver_pending(conn, api)
+    telegram.deliver_pending(conn, api)
+    assert api.texts() == ["#1 hi"]
+    assert conn.execute("SELECT status FROM events WHERE id = %s", (event_id,)).fetchone()["status"] == "done"
 
 def test_notify_rate_limit_per_user(conn, api, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "NOTIFY_PER_HOUR", 10)
@@ -118,7 +123,7 @@ def test_notify_rate_limit_per_user(conn, api, tmp_path, monkeypatch):
     db.enqueue(conn, conversation_id, "spam me")
     calls = [notify_call(f"toolu_{i}", f"n{i}") for i in range(11)]
     run_turn(conn, ScriptedLLM([make_response(*calls, stop_reason="tool_use"), answer()]), api, tmp_path)
-    assert api.texts() == [f"n{i}" for i in range(10)]
+    assert api.texts() == [f"#{i + 1} n{i}" for i in range(10)]
     last = notify_rows(conn)[-1]
     assert last["status"] == "failed" and "rate limited" in last["result"]
 

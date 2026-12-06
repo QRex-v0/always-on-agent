@@ -24,12 +24,16 @@ class FakeTelegram:
         self.updates: list[dict[str, Any]] = []
         self.fail_with: BaseException | None = None
         self.calls: list[dict[str, Any]] = []  # button answers and edits
+        # Errors raised after a sendMessage was delivered (the reply was lost), one per send.
+        self.deliver_then_fail: list[BaseException] = []
 
     def call(self, method: str, params: dict[str, Any], timeout_s: float = 15) -> Any:
         if method == "sendMessage":
             if self.fail_with is not None:
                 raise self.fail_with
             self.sent.append(params)
+            if self.deliver_then_fail:
+                raise self.deliver_then_fail.pop(0)
             return {"message_id": len(self.sent)}
         if method == "getUpdates":
             return [u for u in self.updates if u["update_id"] >= params["offset"]]

@@ -315,6 +315,35 @@ def delete_schedule(conn: psycopg.Connection, email: str, schedule_id: int) -> N
         raise Rejected(404, "not_found", "Schedule not found.")
 
 
+DELIVERY_RESOLUTIONS = ("delivered", "not_delivered")
+
+
+def unresolved_deliveries(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:
+    """Telegram messages whose delivery is unknown (at_most_once: never resent). The owner says what happened."""
+    return [
+        {"id": r["id"], "kind": r["kind"], "text": r["text"], "error": r["error"], "policy": r["policy"],
+         "at": _iso(r["claimed_at"] or r["created_at"]), "conversation_id": r["conversation_id"]}
+        for r in conn.execute(
+            """SELECT o.*, e.conversation_id FROM telegram_outbox o LEFT JOIN events e ON e.id = o.event_id
+                WHERE o.owner_email = %s AND o.status = 'unknown' AND o.resolution IS NULL
+                ORDER BY o.id DESC LIMIT %s""",
+            (email, ACTIVITY_LIMIT),
+        )
+    ]
+
+
+def resolve_delivery(conn: psycopg.Connection, email: str, outbox_id: int, resolution: str) -> None:
+    if resolution not in DELIVERY_RESOLUTIONS:
+        raise Rejected(422, "bad_resolution", "Resolution must be delivered or not_delivered.")
+    row = conn.execute(
+        """UPDATE telegram_outbox SET resolution = %s, resolved_at = now()
+            WHERE id = %s AND owner_email = %s AND status = 'unknown' AND resolution IS NULL RETURNING id""",
+        (resolution, outbox_id, email),
+    ).fetchone()
+    if row is None:
+        raise Rejected(404, "not_found", "No unresolved delivery with that id.")
+
+
 def activity(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:
     """What the agent did on its own: scheduled runs, fetches, notifications, Telegram messages. Newest first."""
     since = f"{ACTIVITY_DAYS} days"
@@ -344,8 +373,9 @@ def activity(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:
         })
     for r in conn.execute(
         """SELECT a.id, a.tool, a.args, a.status, a.result, a.created_at, a.idem_key, a.exec_ms,
-                  e.id AS event_id, e.conversation_id, e.source
+                  e.id AS event_id, e.conversation_id, e.source, o.id AS outbox_id, o.status AS outbox_status
              FROM action_log a JOIN events e ON e.id = a.event_id JOIN conversations v ON v.id = e.conversation_id
+             LEFT JOIN telegram_outbox o ON o.idem_key = a.idem_key
             WHERE v.owner_email = %s AND a.tool IN ('fetch', 'notify') AND a.created_at > now() - %s::interval
               AND NOT (a.tool = 'notify' AND a.idem_key IS NULL AND a.status = 'done')
             ORDER BY a.id DESC LIMIT %s""",
@@ -363,9 +393,14 @@ def activity(conn: psycopg.Connection, email: str) -> list[dict[str, Any]]:
             detail = args.get("message", "")
             if r["status"] == "failed":
                 detail += f"\n\nNot sent: {result}"
+        status = "running" if r["status"] == "intent" else r["status"]
+        if r["tool"] == "notify" and r["outbox_id"] is not None:
+            title = f"Notified you on Telegram (#{r['outbox_id']})"
+            status = {"sent": "done", "pending": "retrying", "sending": "running"}.get(r["outbox_status"],
+                                                                                       r["outbox_status"])
         items.append({
             "kind": r["tool"], "at": _iso(r["created_at"]),
-            "status": "running" if r["status"] == "intent" else r["status"],
+            "status": status,
             "title": title, "detail": detail, "result": None,
             "meta": f"from a {r['source']} turn" if r["source"] else None,
             "conversation_id": r["conversation_id"], "event_id": r["event_id"],

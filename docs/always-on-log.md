@@ -201,3 +201,51 @@ Cleanup check after the correction:
   14 skipped (Firecracker excluded).
 - Not done: the Activity view does not list pending requests yet, and there was no live Telegram check of the
   buttons (FakeTelegram only).
+
+## Phase 8: delivery policy per external action (monitor ALERT, 19:40-19:49)
+
+The case: `notify` was delivered by Telegram, the response timed out, and the turn was retried. The timeout was
+logged as a failed send, and `log_external_intent` hands the key of a failed row to the next attempt, so the
+retried turn sent the message again. The outbox had the same gap: a timed-out send went back to `pending` and was
+retried up to 10 times.
+
+Fix:
+- `TelegramError.ambiguous` separates "Telegram did not act" (connection refused, DNS, TLS, HTTP 4xx) from "it may
+  have arrived" (timeouts, resets, HTTP 5xx, an unreadable reply). A sender that died mid-send (a row left in
+  `sending`) is ambiguous too.
+- `agent/delivery.py` holds the registry: action type -> policy, a read-only mapping in code. The model only
+  chooses tool arguments, and no tool takes a policy argument. An action type that is not listed is
+  `at_most_once`. The policy is copied onto the outbox row when it is queued.
+- `notify` no longer sends directly. It queues an outbox row keyed `notify:{event}:{n}`, so a retried turn never
+  queues a second row, and sends it at once. The outbox sender is now the only place that sends, and it applies
+  the policy. Definite failures are retried with backoff under every policy.
+- `unknown` rows are listed in the Activity view under "Needs your check", with "It arrived" and "It did not"
+  buttons (`telegram_outbox.resolution`). Neither button resends.
+
+| Action type (outbox kind) | Policy | After an ambiguous outcome |
+|---|---|---|
+| `notify` | at_least_once | sent once more; every copy starts with `#<outbox id>` |
+| `answer` (reply to a Telegram message) | at_most_once | `unknown`, shown in Activity |
+| `error` (turn failed) | at_most_once | `unknown`, shown in Activity |
+| `approval` (schedule change request) | at_most_once | `unknown`; if lost, the request expires and nothing changes |
+| `link`, `budget`, `info` | at_most_once | `unknown`, shown in Activity |
+| anything not listed | at_most_once (default) | `unknown`, shown in Activity |
+
+`schedule_create` and `schedule_delete` are external too, but they only write to the database in one
+transaction, so their outcome is never ambiguous. Their approval message goes through the outbox as `approval`.
+
+Tests (`tests/test_delivery.py`, 12):
+- The monitor's case under `at_least_once` produces exactly two copies, both `#1 The page changed`, and no third
+  send after the turn retry and later outbox passes.
+- Under `at_most_once`, it produces one copy, the row becomes `unknown`, the model is told, and the row is listed
+  in Activity until resolved. Nothing is resent.
+- A crash mid-send follows each row's policy.
+- An undeclared type behaves as `at_most_once`: no prefix, not resent, listed.
+- The model cannot change a policy. No tool schema has such a field, an extra `delivery_policy` argument is
+  ignored, and assigning to the registry raises `TypeError`.
+- 7 cases check how `TelegramClient` classifies errors.
+
+I checked that the tests catch broken code. Treating ambiguous errors as definite (the old behavior) fails 3 tests;
+defaulting undeclared types to `at_least_once` fails 1; dropping the `#id` fails 3. A new Playwright test resolves
+an unknown delivery in the page, and checks that another user gets 404 and a bad value gets 422. Full suite:
+229 passed, 14 skipped.

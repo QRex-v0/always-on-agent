@@ -594,6 +594,7 @@ async function loadActivity() {
 }
 
 function renderActivity(data) {
+  renderDeliveries(data.deliveries || []);
   const list = $("schedule-list");
   $("schedules-empty").hidden = data.schedules.length > 0;
   list.replaceChildren(...data.schedules.map((s) => el("li", { class: "schedule", dataset: { testid: "schedule", id: s.id } },
@@ -626,6 +627,31 @@ function renderActivity(data) {
     if (foot.length) body.push(el("div", { class: "tl-foot" }, ...foot.flatMap((x, i) => (i ? [" · ", x] : [x]))));
     return el("li", { class: "tl-item", dataset: { testid: "activity-item", kind: item.kind } }, ...body);
   }));
+}
+
+function renderDeliveries(deliveries) {
+  $("deliveries-section").hidden = deliveries.length === 0;
+  $("delivery-list").replaceChildren(...deliveries.map((d) => el("li", { class: "schedule check", dataset: { testid: "delivery", id: d.id } },
+    el("div", { class: "schedule-main" },
+      el("div", { class: "schedule-when" }, el("strong", { text: `#${d.id}` }), ` · ${d.kind} · ${fmtWhen(d.at)}`),
+      el("div", { class: "schedule-task", text: d.text }),
+      el("div", { class: "schedule-meta" }, `Did it arrive in Telegram? ${d.error || ""}`)),
+    el("div", { class: "check-actions" },
+      el("button", { type: "button", class: "btn-plain", text: "It arrived", dataset: { testid: "delivery-arrived" },
+        onclick: (e) => resolveDelivery(d, "delivered", e.currentTarget) }),
+      el("button", { type: "button", class: "btn-plain", text: "It did not", dataset: { testid: "delivery-lost" },
+        onclick: (e) => resolveDelivery(d, "not_delivered", e.currentTarget) })))));
+}
+
+async function resolveDelivery(d, resolution, button) {
+  button.disabled = true;
+  try {
+    const data = await api(`/api/deliveries/${d.id}/resolve`, { method: "POST", body: JSON.stringify({ resolution }) });
+    renderDeliveries(data.deliveries);
+  } catch (err) {
+    button.disabled = false;
+    window.alert(err.message);
+  }
 }
 
 async function deleteSchedule(s, button) {

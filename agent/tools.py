@@ -3,7 +3,8 @@
 notify, schedule_create and schedule_delete are 'external': each call is keyed
 `{tool}:{event_id}:{n}` (the n-th call of that tool in the turn). A retry of the turn that
 reaches the same call finds the earlier action_log row and returns its result instead of
-acting again, so a notification is never sent twice for one turn.
+acting again. notify only queues an outbox row (keyed the same way, so a turn never queues one twice);
+how a send with an unknown outcome is handled is the row's delivery policy (agent.delivery).
 fetch and schedule_list only read, so a retry may run them again ('env').
 schedule_create and schedule_delete only file a request that the user approves in Telegram (agent.approvals).
 A fetch marks the turn tainted with the host it read.
@@ -153,24 +154,37 @@ def _notify(ctx: ToolContext, args: dict[str, Any], call_id: str) -> str:
     if chat_id is None:
         raise ToolError("no Telegram chat is linked to this user (run `agent telegram link`); not sent")
     action_id = ctx.action_ids[call_id]
-    # The lock serializes one user's sends, so concurrent turns cannot both slip under the limit.
+    key = conn.execute("SELECT idem_key FROM action_log WHERE id = %s", (action_id,)).fetchone()["idem_key"]
+    # The lock serializes one user's notifications, so concurrent turns cannot both slip under the limit.
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"aoa-notify:{owner}",))
-        sent = conn.execute(
-            """SELECT count(*) AS n FROM action_log a JOIN events e ON e.id = a.event_id
-                 JOIN conversations v ON v.id = e.conversation_id
-                WHERE v.owner_email = %s AND a.tool = 'notify' AND a.idem_key IS NOT NULL AND a.id <> %s
-                  AND a.created_at > now() - interval '1 hour'
-                  AND (a.status = 'done' OR (a.status = 'intent' AND a.created_at < now() - interval '5 minutes'))""",
-            (owner, action_id),
-        ).fetchone()["n"]
-        if sent >= config.NOTIFY_PER_HOUR:
-            raise ToolError(f"rate limited: at most {config.NOTIFY_PER_HOUR} notifications per hour; not sent")
-        result = telegram.send_now(ctx.telegram_api, chat_id, message)
-        output = f"sent to the user's Telegram chat (message_id {result.get('message_id')})"
-        conn.execute("UPDATE action_log SET status = 'done', result = %s WHERE id = %s", (output, action_id))
+        existing = conn.execute("SELECT id FROM telegram_outbox WHERE idem_key = %s", (key,)).fetchone()
+        if existing:
+            outbox_id = existing["id"]  # queued by an earlier attempt of this turn; never queued twice
+        else:
+            queued = conn.execute(
+                """SELECT count(*) AS n FROM telegram_outbox WHERE owner_email = %s AND kind = 'notify'
+                      AND created_at > now() - interval '1 hour'""",
+                (owner,),
+            ).fetchone()["n"]
+            if queued >= config.NOTIFY_PER_HOUR:
+                raise ToolError(f"rate limited: at most {config.NOTIFY_PER_HOUR} notifications per hour; not sent")
+            outbox_id = telegram.queue_message(conn, chat_id, message, kind="notify", owner_email=owner,
+                                               event_id=ctx.event["id"], idem_key=key)
+    telegram.deliver_pending(conn, ctx.telegram_api, only_id=outbox_id)
+    row = conn.execute("SELECT status, error, policy FROM telegram_outbox WHERE id = %s", (outbox_id,)).fetchone()
+    if row["status"] == "sent":
+        output = f"sent to the user's Telegram chat as #{outbox_id}"
+    elif row["status"] == "unknown":
+        output = (f"#{outbox_id}: Telegram did not confirm it, so it may or may not have arrived ({row['error']}). "
+                  "It is not resent automatically; the user can check it in the Activity view.")
+    elif row["status"] == "failed":
+        raise ToolError(f"not sent: {row['error']}")
+    else:
+        output = (f"queued as #{outbox_id}; Telegram did not take it yet ({row['error']}), so it will be sent again "
+                  f"(policy {row['policy']}). Do not send it again yourself.")
+    conn.execute("UPDATE action_log SET status = 'done', result = %s WHERE id = %s", (output, action_id))
     return output
-
 
 def _schedule_create(ctx: ToolContext, args: dict[str, Any]) -> str:
     owner = _require_owner(ctx)
