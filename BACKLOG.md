@@ -33,6 +33,10 @@
 Parking lot for known gaps and ideas. Not being worked on now; pick items up deliberately, one stage at a time.
 
 - **Context compaction.** Conversation history grows without bound, and every turn resends all of it. Summarize or trim old turns, and measure the effect on input tokens and on prompt-cache hits.
+- **Before adding compaction: enforce "all conversation-state changes go through the event queue".**
+  1. AGENTS.md + REVIEW.md: state the rule.
+  2. Architecture test: fail if any module other than `agent/db.py` contains INSERT/UPDATE/DELETE on `messages`.
+  3. Optimistic concurrency: add `conversations.version`. A turn reads it when loading history, and `complete_event` writes only if the version is unchanged (then increments it); otherwise it raises and the event is retried. Test: a concurrent out-of-band write between load and commit makes the turn retry instead of committing on stale history.
 - **Async approval.** Replace the blocking stdin prompt with an `awaiting_approval` state. Auto-approve `env` actions once they are sandboxed; require approval for `external` ones.
 - **Blocking vs skipping a failed event per conversation.** Today a `failed` event is skipped and later events on its conversation run. Conversations with external actions should block instead.
 - **Retry reconciliation.** Before retrying, reconcile `action_log` rows that have `intent` but no `done`. Needed once external tools exist.
