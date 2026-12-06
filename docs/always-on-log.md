@@ -142,7 +142,8 @@ The first tunnel request failed with HTTP 429 from Cloudflare; a retry 15 s late
 | 19:14:20 | notify sent ("The watched status page changed. Baseline: … Now: …"), Telegram message_id 1227: **5 min 0 s after the change, within one interval** |
 | 19:19:12 | Run 4: same hash as the one stored in the sandbox, no notify; done 19:19:18 |
 | 19:19:49 | Schedule deleted through the web Activity view (Playwright click + confirm), so the demo stops spending; screenshot in `docs/img/always-on-activity.png` |
-| 19:20:16 | Dev stack, tunnel, and page server stopped |
+| 19:20:16 | Quick tunnel stopped. **Correction:** the dev stack and page server were *not* stopped here. I killed only the bash wrappers, and `uv run agent dev` (web :8788, worker, Telegram poller) and `uv run python -m http.server` (:8799) had been reparented to launchd and kept running |
+| 19:26:21 | Found by the monitor. Stopped both trees by process group with SIGTERM: pgid 3309 (`uv` 3311, page server 3312), pgid 3419 (`uv` 3421, `agent dev` 3422), and the children `agent dev` puts in their own groups: web 3424, worker 3425, poller 3426. All exited on SIGTERM; none needed SIGKILL. The launchd jobs (`com.always-on-agent.web` 90835, `com.always-on-agent.worker` 90861) were not touched |
 
 Numbers from the dev database:
 - Telegram turn: $0.0242, 3 model calls.
@@ -157,3 +158,14 @@ Observations:
   conversation's own sandbox (`/workspace/.watch/last_hash`). Run 4 read the hash that run 3 stored.
 - Each scheduled run costs 1-3 cents with history included. The scheduled conversation's history grows every
   run, so a long-running watch needs context compaction (BACKLOG).
+Cleanup check after the correction:
+- `lsof -nP -iTCP -sTCP:LISTEN`: 8799 and 8788 no longer listen; 8787 (launchd web) still does. The only
+  `cloudflared` left is an unrelated, long-running one (another project's config), so the quick tunnel was gone.
+- `pgrep -fl agent`, filtered to this project: only the launchd web (90835) and worker (90861) remain.
+- Telegram: `getWebhookInfo` shows no webhook and 0 pending updates. Three `getUpdates` long polls (8 s each)
+  each held for the full timeout with HTTP 200 and no 409 Conflict, so no other process is polling the bot.
+- While the stray stack ran (19:20 to cleanup), the dev events table shows no new work: all 12 events `done`,
+  the last Telegram event at 18:58:46, and the schedule was already deleted, so it spent nothing. It would
+  still have answered the linked chat during that window.
+- Lesson: `agent dev` starts its children in their own process groups, so stopping a demo means killing the
+  process trees by PID or process group and then checking with `lsof` and `pgrep`, not killing the launcher's shell.
