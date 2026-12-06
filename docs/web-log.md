@@ -102,3 +102,32 @@ The default Anthropic client uses an explicit 120-second SDK timeout for token e
 After all four fixes, 139 tests passed (including the four Chromium scenarios), 14 Firecracker tests skipped, and `node --check` passed. LaunchAgent installation and restart verification are pending explicit approval.
 
 - The Droid session paused on upstream Anthropic linked billing, not the web app budget. Continued without a paid model request by using a deterministic model double and the real Docker sandbox.
+
+## Real-model end-to-end check (2026-12-05, after billing was restored)
+
+Ran against `uv run agent dev` (dev auth as `dev@localhost`, separate `always_on_agent_dev` database, Docker sandbox with no network, `claude-sonnet-5-5`). A headless Chromium session opened `http://127.0.0.1:8788/`, started a new conversation, and sent: run `python3 -c "import platform; print(platform.python_version())"` with bash, then explain the result in about 80 words.
+
+**Turn.** The status line went `Working · step 1` → `Working · step 2` → `Turn done · 2 model calls · sandbox going to sleep`, then the sidebar showed `asleep · 2 steps`. One bash tool card showed `exit 0 · 117 ms` with output `3.12.16`. The answer correctly reported Python 3.12.16. Total turn time was 3.9 s.
+
+**"Last turn" panel against the database** (event 3, two `llm_calls` rows, both `reserved = false`, attempt 1):
+
+| Panel | Shown | Database | Source |
+|---|---|---|---|
+| Enqueue → claim | 4 ms | 4 ms | `events.claimed_at - created_at` |
+| Sandbox wake | 241 ms | 241 ms (`created`) | `events.sandbox_wake_ms` |
+| Tokens in | 2,512 | 1,209 + 1,303 (no cache tokens) | `llm_calls.input_tokens` + cache columns |
+| Tokens out | 226 | 65 + 161 | `llm_calls.output_tokens` |
+| Model calls | 79% · 3.1 s | 1,216 + 1,867 = 3,083 ms | `llm_calls.latency_ms` |
+| Tools | 3% · 117 ms | 117 ms | `action_log.exec_ms` |
+| Other | 11% · 441 ms | 3,882 − 3,083 − 241 − 117 = 441 ms | remainder of `finished_at - claimed_at` |
+
+**Budget accounting.** The two calls cost $0.003068 and $0.004216 (`llm_calls.cost_usd`). Recomputing from the tokens at the configured prices ($2 / $10 per million) gives the same $0.007284. `/api/me` reported `user_spent` 0.0177 before and 0.0250 after, a difference of $0.0073. The header changed from `Today: $0.98 of $1.00 budget left` to `$0.97`. No reservation rows were left behind.
+
+**Streaming.** For a turn without tools (about 250 words), the browser received the text in small pieces from 1.6 s to 7.5 s after Send, so streaming works end to end. After a tool call, the step-2 answer arrived in one burst at the end of the turn. Timestamps showed the cause is upstream:
+
+- The worker's own `pg_notify` deltas for step 2 all went out within 8 ms, just before the call finished.
+- Direct calls to `api.anthropic.com` (SDK 2.17.0, no proxy), run twice, gave the same result. With no tool history, 85–88 text deltas streamed over about 3 s. With the same request after a `tool_result` block, the API sent nothing (not even `message_start`) for 3.4–3.8 s, then sent all 75–96 deltas within 10 ms.
+
+The Anthropic streaming docs don't describe this. The app relays text as soon as it arrives. While the API holds the response, the UI shows the step's "Thinking…" indicator. No app change was made for this.
+
+**Services.** The login LaunchAgents `com.always-on-agent.web` and `com.always-on-agent.worker` are installed in the user's GUI domain (no sudo). Killing each process restarted it under a new process ID, and `/healthz` returned 200. They start at login, not at boot, and have not been reboot-tested.
