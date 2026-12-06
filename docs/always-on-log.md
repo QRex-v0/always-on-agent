@@ -130,7 +130,7 @@ The first tunnel request failed with HTTP 429 from Cloudflare; a retry 15 s late
 | Time     | What happened |
 |----------|---------------|
 | 18:53:19 | `agent telegram link --dev` printed a one-time code |
-| 18:55:03 | Internet scanners found the tunnel within 3 min and asked for `/.env`, `/agent/config.py`, `/NOTES.md`; all 404, because only the demo directory was served |
+| 18:55:03 | Requests for `/.env`, `/agent/config.py`, `/NOTES.md` through the tunnel; all 404, because only the demo directory was served. **Correction:** I first logged these as internet scanners. They were the monitor's own checks that the tunnel exposed nothing but the demo page |
 | 18:58:25 | User sent the code; chat linked, confirmation sent 18:58:26 |
 | 18:58:46 | User: "every 5 minutes, check <tunnel URL> and tell me only if it changed" → event 8 (Telegram) |
 | 18:59:00 | Turn done in 3 model calls; the agent created schedule #1 (every 5 min, its own conversation, baseline hash 02d130522ee13c1d in the task text); reply delivered on Telegram |
