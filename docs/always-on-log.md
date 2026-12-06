@@ -286,3 +286,21 @@ an unknown delivery in the page, and checks that another user gets 404 and a bad
 - Tests: a new Playwright test shows a pending request with its taint, leaves out an expired one, scopes the list
   to its owner, and checks that the list empties live and the timeline gains the rejection after a Reject press.
   Screenshot: `docs/img/always-on-approvals.png`.
+
+## Phase 12: live approval check over Telegram (19:58-20:06, dev stack on 1c83a72)
+
+- First try (event 13) failed on every turn with HTTP 400. Old `thinking` blocks in the conversation history
+  carried signatures tied to an earlier tool list, and the API rejected them. Fix `1c83a72`: the loop drops
+  `thinking` and `redacted_thinking` blocks before resending history. The retry ran cleanly.
+- Approve: event 14 asked for "every 15 min, new conversation, fetch example.com and notify on change". The tool
+  filed request #1 and did not create anything. The request was marked tainted by the trycloudflare.com domain
+  fetched earlier in that conversation, and the approval message showed the warning. After the Approve press at
+  20:03:20, request #1 became `approved`, schedule #2 was created, and Telegram got "Approved request #1: created
+  schedule #2 (every 15 min), first run 2026-12-05 20:18 PST."
+- Reject: event 16 asked to delete schedule #2. The tool filed request #2 and said in its answer that the schedule
+  was not deleted yet. After the Reject press at 20:05:35, request #2 became `rejected` ("rejected by the user"),
+  schedule #2 was still active, and Telegram got "Rejected request #2. Nothing changed."
+- A second tap on the same message (update 306364802) was ignored and did not change any decision. The only side
+  effect was a logged warning: `editMessageReplyMarkup` answered "message is not modified" because the buttons
+  were already gone. This is harmless.
+- Cleanup: schedule #2 was deleted by hand afterwards (20:06) before its first run. It had no runs.
