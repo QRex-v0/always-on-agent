@@ -304,3 +304,13 @@ an unknown delivery in the page, and checks that another user gets 404 and a bad
   effect was a logged warning: `editMessageReplyMarkup` answered "message is not modified" because the buttons
   were already gone. This is harmless.
 - Cleanup: schedule #2 was deleted by hand afterwards (20:06) before its first run. It had no runs.
+
+## Phase 13: restart the launchd services on the new code (20:06)
+
+- `launchctl kickstart -k` on `com.always-on-agent.web` and `com.always-on-agent.worker`. The old PIDs were 90835
+  (web) and 90861 (worker), started 15:48. The new PIDs are 14637 (web) and 14639 (worker), both started
+  20:06:32, after commit 5d04a90 (20:06:21).
+- Web: listening on 127.0.0.1:8787, and `GET /healthz` returns 200. `GET /` returns 503 "sign-in not configured"
+  (missing PUBLIC_HOSTNAME, CF_ACCESS_TEAM_DOMAIN, CF_ACCESS_AUD, ALLOWED_EMAILS). This is not new: the
+  15:48 process logged the same error. The launchd service has no Cloudflare Access settings yet.
+- Worker: logged "startup: processed 0 event(s)" and is polling. Logs are in `~/Library/Logs/AlwaysOnAgent/`.
