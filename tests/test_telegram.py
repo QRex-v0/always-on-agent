@@ -127,3 +127,34 @@ def test_messages_over_budget_are_answered_without_a_turn(conn, api, monkeypatch
     telegram.deliver_pending(conn, api)
     assert events(conn) == []
     assert "daily budget" in api.texts(CHAT)[0]
+
+def test_wrong_code_guesses_are_capped_per_chat(conn, api):
+    for i in range(telegram.LINK_GUESSES_PER_HOUR):
+        api.updates.append(message_update(i + 1, CHAT, "ABCDEFGH"))
+    telegram.poll_once(conn, api)
+    # The sixth try is not checked at all, even with the right code, and the code stays usable.
+    code = telegram.create_link_code(conn, ALICE)
+    api.updates = [message_update(10, CHAT, code)]
+    telegram.poll_once(conn, api)
+    assert conn.execute("SELECT count(*) AS n FROM telegram_chats").fetchone()["n"] == 0
+    assert conn.execute("SELECT used_at FROM telegram_link_codes").fetchone()["used_at"] is None
+    assert outbox(conn) == []
+    # The cap is per chat: another chat can still use the code.
+    api.updates = [message_update(11, 777, code)]
+    telegram.poll_once(conn, api)
+    assert conn.execute("SELECT chat_id FROM telegram_chats").fetchone()["chat_id"] == 777
+    # Plain text from an unlinked chat is not a guess and does not count.
+    api.updates = [message_update(12, 888, "hello there")]
+    telegram.poll_once(conn, api)
+    assert conn.execute("SELECT count(*) AS n FROM telegram_link_failures WHERE chat_id = 888").fetchone()["n"] == 0
+
+
+def test_capped_chat_can_try_again_after_an_hour(conn, api):
+    for i in range(telegram.LINK_GUESSES_PER_HOUR):
+        api.updates.append(message_update(i + 1, CHAT, "ABCDEFGH"))
+    telegram.poll_once(conn, api)
+    conn.execute("UPDATE telegram_link_failures SET created_at = now() - interval '61 minutes'")
+    code = telegram.create_link_code(conn, ALICE)
+    api.updates = [message_update(20, CHAT, code)]
+    telegram.poll_once(conn, api)
+    assert conn.execute("SELECT chat_id FROM telegram_chats").fetchone()["chat_id"] == CHAT

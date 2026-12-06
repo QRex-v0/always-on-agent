@@ -7,7 +7,8 @@ from agent.telegram import TelegramError
 
 ALL_TABLES = (
     "llm_calls, action_log, messages, events, conversations, telegram_link_codes, telegram_chats, "
-    "telegram_state, telegram_outbox, schedules, schedule_runs, budget_notices, schedule_requests"
+    "telegram_state, telegram_outbox, schedules, schedule_runs, budget_notices, schedule_requests, "
+    "telegram_link_failures"
 )
 
 

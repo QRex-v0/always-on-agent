@@ -2,7 +2,8 @@
 
 - `agent telegram link` stores the sha256 of a one-time code. Sending the code to the bot
   from a private chat links that chat to the user and gives it a dedicated conversation.
-- Only linked private chats are served. Every other update is dropped without a reply.
+- Only linked private chats are served. Every other update is dropped without a reply. An unlinked
+  chat that sends LINK_GUESSES_PER_HOUR wrong codes in an hour is not checked again until the hour passes.
 - Buttons on approval messages arrive as callback queries (agent.approvals).
 - A message from a linked chat enqueues an event (source='telegram', reply_chat_id=chat).
   The worker writes the final answer to telegram_outbox in the transaction that completes
@@ -34,6 +35,7 @@ POLL_TIMEOUT_S = 25
 CODE_TTL_MIN = 10
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LENGTH = 8
+LINK_GUESSES_PER_HOUR = 5  # wrong codes per unlinked chat; then its messages are ignored until the hour passes
 MAX_TEXT = 4000  # Telegram's limit is 4096 characters per message, minus room for the "#<id> " prefix
 SEND_ATTEMPTS = 10
 RETRY_STEP_S = 30  # wait 30 s after the first failed send, 60 s after the second, ...
@@ -235,6 +237,15 @@ def handle_update(conn: psycopg.Connection, update: dict[str, Any]) -> str:
         code = _extract_code(text) if isinstance(text, str) else None
         if code is None:
             return "ignored: unlinked chat"
+        # Serializes one chat's guesses, so concurrent pollers cannot both slip under the cap.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"aoa-link:{chat_id}",))
+        wrong = conn.execute(
+            """SELECT count(*) AS n FROM telegram_link_failures
+                WHERE chat_id = %s AND created_at > now() - interval '1 hour'""",
+            (chat_id,),
+        ).fetchone()["n"]
+        if wrong >= LINK_GUESSES_PER_HOUR:
+            return "ignored: unlinked chat, too many wrong codes"  # not checked, so a right guess does not count
         row = conn.execute(
             """UPDATE telegram_link_codes SET used_at = now(), chat_id = %s
                 WHERE code_hash = %s AND used_at IS NULL AND expires_at > now()
@@ -242,6 +253,9 @@ def handle_update(conn: psycopg.Connection, update: dict[str, Any]) -> str:
             (chat_id, _hash(code)),
         ).fetchone()
         if row is None:
+            conn.execute("DELETE FROM telegram_link_failures WHERE chat_id = %s AND created_at < now() - interval '1 day'",
+                         (chat_id,))
+            conn.execute("INSERT INTO telegram_link_failures (chat_id) VALUES (%s)", (chat_id,))
             return "ignored: unlinked chat, bad code"
         owner = row["owner_email"]
         conversation_id = f"tg-{secrets.token_hex(6)}"

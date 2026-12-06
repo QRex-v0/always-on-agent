@@ -249,3 +249,15 @@ I checked that the tests catch broken code. Treating ambiguous errors as definit
 defaulting undeclared types to `at_least_once` fails 1; dropping the `#id` fails 3. A new Playwright test resolves
 an unknown delivery in the page, and checks that another user gets 404 and a bad value gets 422. Full suite:
 229 passed, 14 skipped.
+
+## Phase 9: link-code guess cap (19:50)
+
+- An unlinked chat that sends 5 wrong codes in an hour (`telegram.LINK_GUESSES_PER_HOUR`) is not checked again
+  until the oldest guess is an hour old. While it is capped, even the right code is not checked: it stays unused
+  and the chat gets no reply. Guesses are counted under a per-chat advisory lock in `telegram_link_failures`, and
+  rows older than a day are pruned. Plain text that is not shaped like a code is not counted.
+- Codes are already 8 characters from a 32-letter alphabet (about 10^12) and live 10 minutes, so the cap is
+  defense in depth. It is per chat, as asked. Many chats guessing at once are not capped together.
+- Tests (2 new in `tests/test_telegram.py`): after 5 wrong codes the right code is ignored and stays usable; another
+  chat can still link with it; plain text does not count; an hour later the capped chat can link. With the cap check
+  removed, the first test fails.

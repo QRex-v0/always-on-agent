@@ -223,3 +223,11 @@ ALTER TABLE telegram_outbox ADD COLUMN IF NOT EXISTS resolution TEXT;
 ALTER TABLE telegram_outbox ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS telegram_outbox_unknown_idx ON telegram_outbox (owner_email) WHERE status = 'unknown';
 CREATE INDEX IF NOT EXISTS telegram_outbox_kind_idx ON telegram_outbox (owner_email, kind, created_at);
+
+-- Wrong link codes sent by unlinked chats; after LINK_GUESSES_PER_HOUR in an hour, a chat's codes are not checked.
+CREATE TABLE IF NOT EXISTS telegram_link_failures (
+    id         BIGSERIAL PRIMARY KEY,
+    chat_id    BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS telegram_link_failures_chat_idx ON telegram_link_failures (chat_id, created_at);
