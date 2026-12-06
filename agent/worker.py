@@ -11,10 +11,10 @@ from typing import Any
 
 import psycopg
 
-from agent import budget, config, db, loop
+from agent import budget, config, db, loop, schedules, telegram, tools
 from agent.budget import BudgetExceededError
 from agent.llm import LLM
-from agent.loop import StepInfo
+from agent.loop import HostTool, StepInfo
 from agent.sandbox import DockerError, DockerSandbox, Sandbox
 
 log = logging.getLogger(__name__)
@@ -33,11 +33,20 @@ class ActionLogObserver:
     (intent before, result after), keeps the lease alive, enforces the daily
     budgets before each model call, and announces each change on PROGRESS_CHANNEL."""
 
-    def __init__(self, conn: psycopg.Connection, event: dict[str, Any], lease_s: float) -> None:
+    def __init__(
+        self,
+        conn: psycopg.Connection,
+        event: dict[str, Any],
+        lease_s: float,
+        ctx: tools.ToolContext | None = None,
+        host_tools: list[HostTool] | None = None,
+    ) -> None:
         self._conn = conn
         self._event = event
         self._lease_s = lease_s
-        self._action_ids: dict[str, int] = {}
+        self._ctx = ctx or tools.ToolContext(conn, event)
+        self._kinds = {t.name: t.kind for t in host_tools or []}
+        self._action_ids = self._ctx.action_ids
         self._delta_step = 0
         self._delta_buf: list[str] = []
         self._delta_chars = 0
@@ -97,17 +106,34 @@ class ActionLogObserver:
 
     def before_tool(self, step: StepInfo, tool_use_id: str, name: str, args: dict[str, Any]) -> None:
         db.renew_lease(self._conn, self._event, self._lease_s)
-        self._action_ids[tool_use_id] = db.log_intent(
-            self._conn,
-            event_id=self._event["id"],
-            step_no=step.step_no,
-            kind="env",  # every current tool acts only on the sandbox
-            tool=name,
-            args=args,
-            model_output=step.model_output,
-            idem_key=f"{self._event['id']}:{step.step_no}:{tool_use_id}",
-            attempt=self._event["attempts"],
-        )
+        if self._kinds.get(name) == "external":
+            # Keyed by position in the turn, not tool_use_id, which a retry's new model call changes.
+            n = self._ctx.external_calls[name] = self._ctx.external_calls.get(name, 0) + 1
+            action_id, prior = db.log_external_intent(
+                self._conn,
+                event_id=self._event["id"],
+                step_no=step.step_no,
+                tool=name,
+                args=args,
+                model_output=step.model_output,
+                idem_key=f"{name}:{self._event['id']}:{n}",
+                attempt=self._event["attempts"],
+            )
+            if prior is not None:
+                self._ctx.replays[tool_use_id] = prior
+            self._action_ids[tool_use_id] = action_id
+        else:
+            self._action_ids[tool_use_id] = db.log_intent(
+                self._conn,
+                event_id=self._event["id"],
+                step_no=step.step_no,
+                kind="env",
+                tool=name,
+                args=args,
+                model_output=step.model_output,
+                idem_key=f"{self._event['id']}:{step.step_no}:{tool_use_id}",
+                attempt=self._event["attempts"],
+            )
         self._notify("tool_start", step=step.step_no)
 
     def after_tool(self, step: StepInfo, result: dict[str, Any]) -> None:
@@ -131,6 +157,7 @@ def process_one(
     max_steps: int = 20,
     runs_dir: Path | None = None,
     hibernate_mode: str | None = None,
+    telegram_api: telegram.TelegramAPI | None = None,
 ) -> dict[str, Any] | None:
     """Claim one event and run its turn. Returns the claimed event, or None if there was nothing to do.
 
@@ -156,6 +183,8 @@ def process_one(
             _notify(conn, event, "wake")
             log.info("event %s sandbox %s in %s ms", event["id"], wake.kind, wake.wake_ms)
         history = db.load_history(conn, event["conversation_id"])
+        ctx = tools.ToolContext(conn, event, telegram_api)
+        host_tools = tools.build(ctx)
         result = loop.run(
             event["payload"],
             turn_sandbox,
@@ -163,16 +192,23 @@ def process_one(
             max_steps=max_steps,
             runs_dir=runs_dir or loop.DEFAULT_RUNS_DIR,
             history=history,
-            observer=ActionLogObserver(conn, event, lease_s),
+            observer=ActionLogObserver(conn, event, lease_s, ctx, host_tools),
+            host_tools=host_tools,
         )
-        db.complete_event(conn, event, result.new_messages, stop_reason=result.stop_reason)
+        answer = result.final_answer or f"(No answer: the turn stopped at {result.stop_reason}.)"
+        db.complete_event(
+            conn, event, result.new_messages, stop_reason=result.stop_reason,
+            also=lambda c: _queue_reply(c, event, answer, "answer"),
+        )
         _notify(conn, event, "done")
+        _deliver_quietly(conn, telegram_api, event)
     except BudgetExceededError as exc:
         # Retrying cannot help until the budget day rolls over, so fail now.
         held = _fail_quietly(conn, event, str(exc), "budget")
         log.warning("event %s stopped: %s", event["id"], exc)
         if held:
             _notify(conn, event, "failed")
+            _after_failure(conn, telegram_api, event, str(exc), budget_exceeded=True)
         return event
     except BaseException as exc:
         # BaseException too: on Ctrl-C, hand the event back now instead of waiting for the lease.
@@ -181,6 +217,9 @@ def process_one(
         log.error("event %s attempt %s failed (%s): %s", event["id"], event["attempts"], status, error)
         if status in ("pending", "failed"):
             _notify(conn, event, "retry" if status == "pending" else "failed")
+        if status == "failed":
+            _after_failure(conn, telegram_api, event, "The agent hit an internal error on this message and gave up "
+                           "after retrying.")
         if not isinstance(exc, Exception):
             raise
         return event
@@ -191,6 +230,44 @@ def process_one(
 
     log.info("event %s done: %s steps, stop=%s", event["id"], result.steps, result.stop_reason)
     return event
+
+
+def _queue_reply(conn: psycopg.Connection, event: dict[str, Any], text: str, kind: str) -> None:
+    """Queue the turn's reply for the Telegram chat it came from (Telegram events only)."""
+    if event.get("reply_chat_id") is None:
+        return
+    telegram.queue_message(
+        conn, event["reply_chat_id"], text, kind=kind, owner_email=budget.conversation_owner(conn, event["conversation_id"]),
+        event_id=event["id"], idem_key=f"answer:{event['id']}",
+    )
+
+
+def _deliver_quietly(conn: psycopg.Connection, api: telegram.TelegramAPI | None, event: dict[str, Any]) -> None:
+    if api is None or (event.get("reply_chat_id") is None and event.get("source") != "schedule"):
+        return
+    try:
+        telegram.deliver_pending(conn, api)
+    except (psycopg.Error, telegram.TelegramError) as exc:
+        # The row stays queued; the Telegram poller and the scheduler retry it.
+        log.error("event %s: Telegram delivery failed: %s: %s", event["id"], type(exc).__name__, exc)
+
+
+def _after_failure(
+    conn: psycopg.Connection, api: telegram.TelegramAPI | None, event: dict[str, Any], message: str,
+    budget_exceeded: bool = False,
+) -> None:
+    """Tell the user a turn they care about failed: the Telegram sender, or (over budget) a schedule's owner."""
+    try:
+        with conn.transaction():
+            _queue_reply(conn, event, message, "error")
+            if budget_exceeded and event.get("source") == "schedule":
+                owner = budget.conversation_owner(conn, event["conversation_id"])
+                if owner:
+                    schedules.budget_notice(conn, owner, message)
+    except psycopg.Error as exc:
+        log.error("event %s: could not queue the failure notice: %s", event["id"], type(exc).__name__)
+        return
+    _deliver_quietly(conn, api, event)
 
 
 def _notify(conn: psycopg.Connection, event: dict[str, Any], kind: str, **extra: Any) -> None:

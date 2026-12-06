@@ -93,3 +93,94 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS stop_reason TEXT;          -- end_tu
 CREATE INDEX IF NOT EXISTS llm_calls_created_idx ON llm_calls (created_at);
 -- A conversation's events, and per-user rate limits.
 CREATE INDEX IF NOT EXISTS events_conversation_idx ON events (conversation_id, id);
+
+-- Where an event came from: web | cli | telegram | schedule (NULL: written before this column).
+ALTER TABLE events ADD COLUMN IF NOT EXISTS source TEXT;
+-- Telegram chat that gets the turn's final answer (Telegram messages only; scheduled turns reach the user via notify).
+ALTER TABLE events ADD COLUMN IF NOT EXISTS reply_chat_id BIGINT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS schedule_id BIGINT;
+
+-- Telegram. A one-time code printed by `agent telegram link` pairs a private chat with a user.
+CREATE TABLE IF NOT EXISTS telegram_link_codes (
+    code_hash   TEXT PRIMARY KEY,   -- sha256 of the code; the code itself is never stored
+    owner_email TEXT NOT NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    used_at     TIMESTAMPTZ,
+    chat_id     BIGINT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS telegram_chats (
+    chat_id         BIGINT PRIMARY KEY,
+    owner_email     TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,  -- the dedicated conversation that messages from this chat go to
+    linked_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS telegram_chats_owner_idx ON telegram_chats (owner_email, linked_at DESC);
+
+-- getUpdates offset: advanced in the same transaction that handles the update.
+CREATE TABLE IF NOT EXISTS telegram_state (
+    id            INT PRIMARY KEY CHECK (id = 1),
+    update_offset BIGINT NOT NULL DEFAULT 0
+);
+
+-- Messages to send to Telegram. Sent at most once: a row left in 'sending' by a crash becomes 'unknown'.
+CREATE TABLE IF NOT EXISTS telegram_outbox (
+    id          BIGSERIAL PRIMARY KEY,
+    chat_id     BIGINT NOT NULL,
+    owner_email TEXT,
+    kind        TEXT NOT NULL,      -- answer | error | link | budget | info
+    text        TEXT NOT NULL,
+    event_id    BIGINT REFERENCES events(id),
+    idem_key    TEXT UNIQUE,
+    status      TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'sending', 'sent', 'failed', 'unknown')),
+    attempts    INT NOT NULL DEFAULT 0,
+    error       TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claimed_at  TIMESTAMPTZ,
+    sent_at     TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS telegram_outbox_open_idx ON telegram_outbox (id) WHERE status IN ('pending', 'sending');
+CREATE INDEX IF NOT EXISTS telegram_outbox_owner_idx ON telegram_outbox (owner_email, id);
+
+-- Schedules: exactly one of cron / interval_s is set.
+CREATE TABLE IF NOT EXISTS schedules (
+    id               BIGSERIAL PRIMARY KEY,
+    owner_email      TEXT NOT NULL,
+    conversation_id  TEXT NOT NULL,
+    cron             TEXT,
+    interval_s       INT,
+    task             TEXT NOT NULL,
+    next_due_at      TIMESTAMPTZ NOT NULL,
+    created_by_event BIGINT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    deleted_at       TIMESTAMPTZ,
+    CHECK ((cron IS NULL) <> (interval_s IS NULL))
+);
+
+CREATE INDEX IF NOT EXISTS schedules_due_idx ON schedules (next_due_at) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS schedules_owner_idx ON schedules (owner_email) WHERE deleted_at IS NULL;
+
+-- One row per due time; the unique key is what makes a due time fire once across workers.
+CREATE TABLE IF NOT EXISTS schedule_runs (
+    id          BIGSERIAL PRIMARY KEY,
+    schedule_id BIGINT NOT NULL REFERENCES schedules(id),
+    due_at      TIMESTAMPTZ NOT NULL,
+    event_id    BIGINT REFERENCES events(id),
+    status      TEXT NOT NULL CHECK (status IN ('enqueued', 'skipped_budget', 'skipped_busy')),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (schedule_id, due_at)
+);
+
+-- "Over budget, scheduled runs skipped" is sent once per user per budget day.
+CREATE TABLE IF NOT EXISTS budget_notices (
+    owner_email TEXT NOT NULL,
+    day         DATE NOT NULL,
+    PRIMARY KEY (owner_email, day)
+);
+
+-- Activity view and the notify rate limit.
+CREATE INDEX IF NOT EXISTS action_log_tool_idx ON action_log (tool, id) WHERE tool IN ('fetch', 'notify');

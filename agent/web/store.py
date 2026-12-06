@@ -245,7 +245,7 @@ def enqueue_message(
                 "INSERT INTO conversations (id, owner_email, title) VALUES (%s, %s, %s)",
                 (conversation_id, email, make_title(text)),
             )
-        event_id = db.enqueue(conn, conversation_id, text)
+        event_id = db.enqueue(conn, conversation_id, text, source="web")
     return conversation_id, event_id
 
 

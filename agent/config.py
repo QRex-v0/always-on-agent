@@ -82,3 +82,20 @@ RATE_LIMIT_PER_HOUR: int = _get_int("RATE_LIMIT_PER_HOUR", 60)
 MAX_MESSAGE_CHARS: int = _get_int("MAX_MESSAGE_CHARS", 8000)
 MAX_CONVERSATIONS_PER_USER: int = max(1, _get_int("MAX_CONVERSATIONS_PER_USER", 50))
 SANDBOX_IDLE_HOURS: int = max(1, _get_int("SANDBOX_IDLE_HOURS", 24))
+
+# Set by `agent dev` for its child processes; relaxes the schedule minimum interval.
+DEV_MODE: bool = (_get_str("AGENT_DEV_MODE") or "") == "1"
+
+# Telegram bot (long polling; no public URL needed).
+TELEGRAM_BOT_TOKEN: str | None = _get_str("TELEGRAM_BOT_TOKEN")
+NOTIFY_PER_HOUR: int = max(1, _get_int("NOTIFY_PER_HOUR", 10))
+
+# Schedules. Cron expressions are read in SCHEDULE_TIMEZONE.
+SCHEDULE_TIMEZONE: str = _get_str("SCHEDULE_TIMEZONE") or BUDGET_TIMEZONE
+SCHEDULE_MIN_INTERVAL_MIN: int = 5 if DEV_MODE else max(15, _get_int("SCHEDULE_MIN_INTERVAL_MIN", 15))
+MAX_SCHEDULES_PER_USER: int = max(1, _get_int("MAX_SCHEDULES_PER_USER", 10))
+
+# fetch tool, run by the worker on the host. Only these domains (and their subdomains) can be fetched.
+FETCH_ALLOWED_DOMAINS: tuple[str, ...] = _get_list("FETCH_ALLOWED_DOMAINS")
+FETCH_TIMEOUT_S: float = _get_float("FETCH_TIMEOUT_S", 10.0)
+FETCH_MAX_BYTES: int = _get_int("FETCH_MAX_BYTES", 2_000_000)

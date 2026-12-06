@@ -1,6 +1,7 @@
 """PostgreSQL access: schema, event queue, conversation history, and the action log."""
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,15 @@ def apply_schema(conn: psycopg.Connection) -> None:
         conn.execute(sql)
 
 
-def enqueue(conn: psycopg.Connection, conversation_id: str, payload: str) -> int:
+def enqueue(
+    conn: psycopg.Connection,
+    conversation_id: str,
+    payload: str,
+    *,
+    source: str | None = None,
+    reply_chat_id: int | None = None,
+    schedule_id: int | None = None,
+) -> int:
     with conn.transaction():
         # Coordinate with idle cleanup, including sends made through the CLI.
         conn.execute(
@@ -47,8 +56,9 @@ def enqueue(conn: psycopg.Connection, conversation_id: str, payload: str) -> int
             (conversation_id,),
         )
         row = conn.execute(
-            "INSERT INTO events (conversation_id, payload, status) VALUES (%s, %s, 'pending') RETURNING id",
-            (conversation_id, payload),
+            """INSERT INTO events (conversation_id, payload, status, source, reply_chat_id, schedule_id)
+               VALUES (%s, %s, 'pending', %s, %s, %s) RETURNING id""",
+            (conversation_id, payload, source, reply_chat_id, schedule_id),
         ).fetchone()
         # NOTIFY is delivered only when this transaction commits.
         conn.execute(f"NOTIFY {NOTIFY_CHANNEL}")
@@ -155,11 +165,13 @@ def complete_event(
     event: dict[str, Any],
     new_messages: list[dict[str, Any]],
     stop_reason: str | None = None,
+    also: Callable[[psycopg.Connection], None] | None = None,
 ) -> None:
     """Write the turn's messages and mark the event done, all in one transaction.
 
     The status check fences out a worker whose lease was taken over: its messages
-    are rolled back along with everything else.
+    are rolled back along with everything else. `also` runs inside the same
+    transaction (for example, to queue the answer for Telegram).
     """
     with conn.transaction():
         cur = conn.execute(
@@ -187,6 +199,8 @@ def complete_event(
         conn.execute(
             "UPDATE conversations SET last_activity_at = now() WHERE id = %s", (event["conversation_id"],)
         )
+        if also is not None:
+            also(conn)
 
 
 def fail_event(conn: psycopg.Connection, event: dict[str, Any], error: str, stop_reason: str) -> bool:
@@ -258,6 +272,41 @@ def log_intent(
             (event_id, step_no, kind, tool, Jsonb(args), Jsonb(model_output), idem_key, attempt),
         ).fetchone()
     return row["id"]
+
+
+def log_external_intent(
+    conn: psycopg.Connection,
+    *,
+    event_id: int,
+    step_no: int,
+    tool: str,
+    args: dict[str, Any],
+    model_output: dict[str, Any],
+    idem_key: str,
+    attempt: int | None = None,
+) -> tuple[int, dict[str, Any] | None]:
+    """Log an external action that must happen at most once per idem_key.
+
+    Returns (action_id, prior). prior is None when this call should act. Otherwise it is
+    the earlier row with the same key (done, or left as intent by an attempt that stopped):
+    this call gets its own row, without the key, and must not act again. A key whose earlier
+    row failed is handed to the new row, so a failed send can be tried again.
+    """
+    insert = """INSERT INTO action_log (event_id, step_no, kind, tool, args, model_output, status, idem_key, attempt)
+                VALUES (%s, %s, 'external', %s, %s, %s, 'intent', %s, %s)"""
+
+    def values(key: str | None) -> tuple[Any, ...]:
+        return (event_id, step_no, tool, Jsonb(args), Jsonb(model_output), key, attempt)
+
+    with conn.transaction():
+        row = conn.execute(insert + " ON CONFLICT (idem_key) DO NOTHING RETURNING id", values(idem_key)).fetchone()
+        if row is not None:
+            return row["id"], None
+        prior = conn.execute("SELECT * FROM action_log WHERE idem_key = %s FOR UPDATE", (idem_key,)).fetchone()
+        if prior["status"] == "failed":
+            conn.execute("UPDATE action_log SET idem_key = NULL WHERE id = %s", (prior["id"],))
+            return conn.execute(insert + " RETURNING id", values(idem_key)).fetchone()["id"], None
+        return conn.execute(insert + " RETURNING id", values(None)).fetchone()["id"], prior
 
 
 def log_llm_call(

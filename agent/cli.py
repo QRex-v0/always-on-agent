@@ -6,6 +6,8 @@
     agent show --conversation <id>                   print a conversation's history and action log
     agent web [--dev-user EMAIL]                     run the web server
     agent dev                                        run a loopback dev server and Docker worker
+    agent telegram link [--user EMAIL] [--dev]       print a one-time code that links a Telegram chat
+    agent telegram run [--dev]                       long-poll Telegram and deliver replies
 
 `uv run python -m agent.cli ...` works too. A bare task (no subcommand) means `run`.
 """
@@ -18,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -31,7 +34,7 @@ from agent.loop import run
 from agent.firecracker import FIRECRACKER_HIBERNATE_MODES, FirecrackerSandbox
 from agent.sandbox import HIBERNATE_MODES, DockerSandbox, LocalSandbox, Sandbox
 
-COMMANDS = ("run", "enqueue", "worker", "show", "web", "dev")
+COMMANDS = ("run", "enqueue", "worker", "show", "web", "dev", "telegram")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
@@ -82,9 +85,18 @@ def main(argv: list[str] | None = None) -> int:
     p_dev = sub.add_parser("dev", help="Run the local web app and Docker worker on a separate database.")
     p_dev.add_argument("--port", type=int, default=config.WEB_PORT + 1)
 
+    p_tg = sub.add_parser("telegram", help="Telegram channel: link a chat, or run the poller.")
+    tg_sub = p_tg.add_subparsers(dest="telegram_command", required=True)
+    p_link = tg_sub.add_parser("link", help="Print a one-time code; send it to the bot to link your chat.")
+    p_link.add_argument("--user", help="Email of the user to link (default: the only ALLOWED_EMAILS entry).")
+    p_link.add_argument("--dev", action="store_true", help="Use DEV_DATABASE_URL; the user defaults to dev@localhost.")
+    p_tg_run = tg_sub.add_parser("run", help="Long-poll getUpdates and deliver queued replies.")
+    p_tg_run.add_argument("--dev", action="store_true", help="Use DEV_DATABASE_URL.")
+    p_tg_run.add_argument("--log-file", type=Path, help="Also log to this file (rotated at 10 MB, 5 kept).")
+
     args = parser.parse_args(argv)
     commands = {"run": _cmd_run, "enqueue": _cmd_enqueue, "worker": _cmd_worker, "show": _cmd_show,
-                "web": _cmd_web, "dev": _cmd_dev}
+                "web": _cmd_web, "dev": _cmd_dev, "telegram": _cmd_telegram}
     return commands[args.command](args)
 
 
@@ -155,7 +167,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_enqueue(args: argparse.Namespace) -> int:
     with db.connect() as conn:
         db.apply_schema(conn)
-        event_id = db.enqueue(conn, args.conversation, args.text)
+        event_id = db.enqueue(conn, args.conversation, args.text, source="cli")
     print(f"enqueued event {event_id} on conversation {args.conversation}")
     return 0
 
@@ -182,7 +194,9 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     else:
         sandbox = LocalSandbox(require_approval=not args.no_approval)
     llm = AnthropicLLM()
-    options: dict[str, Any] = {"lease_s": args.lease, "max_steps": args.max_steps, "hibernate_mode": args.hibernate}
+    telegram_api = _telegram_api()
+    options: dict[str, Any] = {"lease_s": args.lease, "max_steps": args.max_steps, "hibernate_mode": args.hibernate,
+                               "telegram_api": telegram_api}
     with db.connect() as conn:
         db.apply_schema(conn)
         if args.once:
@@ -190,6 +204,15 @@ def _cmd_worker(args: argparse.Namespace) -> int:
             if event is None:
                 print("no event to process")
             return 0
+        # Every worker process runs a scheduler; the database makes each due time fire once.
+        from agent import schedules
+
+        stop = threading.Event()
+        scheduler = threading.Thread(
+            target=schedules.run_scheduler, args=(None, stop), kwargs={"api": telegram_api},
+            name="scheduler", daemon=True,
+        )
+        scheduler.start()
         with db.connect(autocommit=True) as listen_conn:
             try:
                 worker.run_forever(
@@ -199,6 +222,57 @@ def _cmd_worker(args: argparse.Namespace) -> int:
                 )
             except KeyboardInterrupt:
                 return 130
+            finally:
+                stop.set()
+    return 0
+
+
+def _telegram_api():
+    from agent import telegram
+
+    return telegram.TelegramClient() if config.TELEGRAM_BOT_TOKEN else None
+
+
+def _cmd_telegram(args: argparse.Namespace) -> int:
+    from agent import telegram
+
+    database = None
+    if args.dev:
+        database = _dev_database()
+        if database is None:
+            return 2
+    if args.telegram_command == "link":
+        user = args.user or ("dev@localhost" if args.dev else None)
+        if user is None and len(config.ALLOWED_EMAILS) == 1:
+            user = config.ALLOWED_EMAILS[0]
+        if user is None:
+            print("Give --user EMAIL (ALLOWED_EMAILS does not name exactly one user).", file=sys.stderr)
+            return 2
+        with db.connect(database) as conn:
+            db.apply_schema(conn)
+            code = telegram.create_link_code(conn, user)
+        where = "your bot"
+        if config.TELEGRAM_BOT_TOKEN:
+            try:
+                where = f"https://t.me/{telegram.TelegramClient().call('getMe', {})['username']}"
+            except telegram.TelegramError:
+                pass
+        print(f"Send this code to {where} within {telegram.CODE_TTL_MIN} minutes: {code}")
+        return 0
+    if not config.TELEGRAM_BOT_TOKEN:
+        print("TELEGRAM_BOT_TOKEN is not set. Add it to .env.", file=sys.stderr)
+        return 1
+    setup_logging(args.log_file)
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    with db.connect(database) as conn:
+        db.apply_schema(conn)
+        try:
+            telegram.run_poller(conn, telegram.TelegramClient())
+        except telegram.TelegramError as exc:
+            print(f"telegram: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 130
     return 0
 
 
@@ -269,17 +343,19 @@ def _cmd_dev(args: argparse.Namespace) -> int:
     except psycopg.Error:
         print("Cannot connect to DEV_DATABASE_URL. Start PostgreSQL and create the development database.", file=sys.stderr)
         return 1
-    env = {**os.environ, "SANDBOX_NETWORK": "none", "SANDBOX_HIBERNATE": "stop"}
+    env = {**os.environ, "SANDBOX_NETWORK": "none", "SANDBOX_HIBERNATE": "stop", "AGENT_DEV_MODE": "1"}
     base = [sys.executable, "-m", "agent.cli"]
     commands = [
-        [*base, "web", "--host", host, "--port", str(args.port), "--dev-user", "dev@localhost"],
-        [*base, "worker", "--loop", "--sandbox", "docker"],
+        ([*base, "web", "--host", host, "--port", str(args.port), "--dev-user", "dev@localhost"], env),
+        ([*base, "worker", "--loop", "--sandbox", "docker"], {**env, "DATABASE_URL": database}),
     ]
-    print(f"Developer app: http://{host}:{args.port}/ (Ctrl-C to stop both processes)", flush=True)
+    if config.TELEGRAM_BOT_TOKEN:
+        commands.append(([*base, "telegram", "run", "--dev"], env))
+    print(f"Developer app: http://{host}:{args.port}/ (Ctrl-C to stop all processes)", flush=True)
     procs: list[subprocess.Popen] = []
     try:
         signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
-        for command, child_env in zip(commands, (env, {**env, "DATABASE_URL": database})):
+        for command, child_env in commands:
             procs.append(subprocess.Popen(command, env=child_env, start_new_session=True))
         while all(p.poll() is None for p in procs):
             time.sleep(0.25)

@@ -3,6 +3,7 @@
 import json
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -80,10 +81,38 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def build_system_prompt(sandbox: Sandbox) -> str:
+HOST_TOOLS_PROMPT = """\
+These tools run outside the sandbox, on the agent's server: {names}.
+The sandbox has no internet access; use fetch to read a web page.
+notify sends the user a Telegram message. Use it only when the user asked to be told about something."""
+
+
+@dataclass(frozen=True)
+class HostTool:
+    """A tool the worker runs itself, outside the sandbox (fetch, notify, schedules).
+
+    kind is recorded in action_log: 'env' for tools that are safe to run again on a
+    retry, 'external' for side effects outside the system that must happen at most once.
+    run(args, tool_use_id) returns the tool output; an exception becomes an error result.
+    """
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    kind: str
+    run: Callable[[dict[str, Any], str], str]
+
+    def schema(self) -> dict[str, Any]:
+        return {"name": self.name, "description": self.description, "input_schema": self.input_schema}
+
+
+def build_system_prompt(sandbox: Sandbox, host_tools: list[HostTool] | None = None) -> str:
     # The Environment block goes first: it is fixed per sandbox, so the prompt
     # prefix stays identical across turns and can be served from the prompt cache.
-    return f"{sandbox.environment()}\n\n{SYSTEM_PROMPT}"
+    prompt = f"{sandbox.environment()}\n\n{SYSTEM_PROMPT}"
+    if host_tools:
+        prompt += "\n\n" + HOST_TOOLS_PROMPT.format(names=", ".join(t.name for t in host_tools))
+    return prompt
 
 
 @dataclass(frozen=True)
@@ -136,6 +165,7 @@ def run(
     runs_dir: Path = DEFAULT_RUNS_DIR,
     history: list[dict[str, Any]] | None = None,
     observer: TurnObserver | None = None,
+    host_tools: list[HostTool] | None = None,
 ) -> RunResult:
     run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}"
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -143,7 +173,9 @@ def run(
 
     messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": task}]
     first_new = len(messages) - 1
-    system = build_system_prompt(sandbox)
+    system = build_system_prompt(sandbox, host_tools)
+    host = {t.name: t for t in host_tools or []}
+    tools = [*TOOLS, *(t.schema() for t in host.values())]
     total_in = total_out = 0
     final_answer = ""
     stop_reason = "max_steps"
@@ -157,11 +189,11 @@ def run(
         if on_delta is not None and getattr(llm, "streams_text", False):
             call_kwargs["on_text"] = lambda text, n=step_no: on_delta(n, text)
         if reserve := getattr(observer, "reserve_model_call", None):
-            reserve(step_no, llm, system, messages, TOOLS)
+            reserve(step_no, llm, system, messages, tools)
         if observer:
             observer.on_step(step_no)
         call_started = time.perf_counter()
-        response = llm.complete(system=system, messages=messages, tools=TOOLS, **call_kwargs)
+        response = llm.complete(system=system, messages=messages, tools=tools, **call_kwargs)
         latency_ms = _ms_since(call_started)
         total_in += response.input_tokens
         total_out += response.output_tokens
@@ -191,7 +223,7 @@ def run(
         for call in tool_calls:
             if observer:
                 observer.before_tool(step, call.id, call.name, call.input)
-            result = _run_tool(sandbox, call.id, call.name, call.input)
+            result = _run_tool(sandbox, call.id, call.name, call.input, host)
             if observer:
                 observer.after_tool(step, result)
             tool_results.append(result)
@@ -256,12 +288,16 @@ def truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
     return text[:head] + marker + text[-tail:]
 
 
-def _run_tool(sandbox: Sandbox, tool_use_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _run_tool(
+    sandbox: Sandbox, tool_use_id: str, name: str, args: dict[str, Any], host: dict[str, HostTool] | None = None
+) -> dict[str, Any]:
     started = time.perf_counter()
     exec_ms: int | None = None
     is_error = False
     try:
-        if name == "bash":
+        if host and name in host:
+            output = host[name].run(args, tool_use_id)
+        elif name == "bash":
             result = sandbox.exec(args["command"])
             # The sandbox times only the command, not the approval prompt before it.
             exec_ms = result.duration_ms
