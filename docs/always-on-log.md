@@ -314,3 +314,19 @@ an unknown delivery in the page, and checks that another user gets 404 and a bad
   (missing PUBLIC_HOSTNAME, CF_ACCESS_TEAM_DOMAIN, CF_ACCESS_AUD, ALLOWED_EMAILS). This is not new: the
   15:48 process logged the same error. The launchd service has no Cloudflare Access settings yet.
 - Worker: logged "startup: processed 0 event(s)" and is polling. Logs are in `~/Library/Logs/AlwaysOnAgent/`.
+
+## Phase 14: transient vs permanent errors (20:10-20:25)
+
+- Worker (`48d76b8`): `worker.is_transient` decides whether a failed turn is retried. Transient errors are
+  timeouts, connection errors, 429, 5xx, 529 overloaded (also when sent mid-stream with status 200; the body names
+  the type), database connection errors, sandbox (Docker/Firecracker) errors, and a lost lease. Anything else, such
+  as a 400 invalid request or a bug, fails the event on attempt 1 with the error stored and stop reason `error`.
+  The Telegram sender is told that retrying would not fix it. Event 13's 400 would now have failed once instead
+  of three times.
+- Telegram sender (monitor low finding, `822629a`): `TelegramError.permanent` is set for HTTP 4xx other than 429
+  (400 chat not found, 403 bot blocked). The outbox marks such a row `failed` at once with the error
+  "not retried (permanent): ...". Definite transient failures (429, refused, DNS) still back off for up to 10
+  attempts, and ambiguous ones still follow the row's delivery policy.
+- Tests: 13 worker cases (9 transient retried and then done, 4 permanent failed on attempt 1), 2 more client
+  classification cases (403, 429), and 2 outbox tests (403 stops at once and is never resent; 429 is retried and
+  then sent). Full suite: 251 passed, 14 skipped.
