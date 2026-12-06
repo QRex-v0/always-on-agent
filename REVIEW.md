@@ -47,6 +47,11 @@ Walk the diff against each category. For each one that applies, either point to 
 - Do tests cover the failure paths, not just the happy path?
 - Do tests run offline (fake LLM, no real API calls) and deterministically?
 
+### 10. General rules
+- Persisted model outputs are bound to the harness version: a prompt or tool change can invalidate stored history.
+- Classify each error as transient or permanent before retrying; retrying a permanent error only repeats it.
+- Verify the outcome, not just the action (for example, the service stopped, not only its wrapper process was killed).
+
 ## Reviewer prompt
 
 Paste this to the reviewing agent, with the stage name and the commit range:

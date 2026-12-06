@@ -7,6 +7,7 @@ These rules apply to every agent working in this repository, including Droid, Cl
 - Never read, open, search, quote, summarize, or use the contents of `NOTES.md`. It holds the user's private notes. Don't run commands such as `cat`, `grep`, `rg`, `head`, `tail`, `less`, or `sed` on it, and don't include it in searches or context. If a search or listing turns it up, skip it.
 - Don't create copies of `NOTES.md`, move it, or remove it from `.gitignore`.
 - When asked to review code, follow `REVIEW.md`. Never review a change you authored in the same session.
+- Never use the owner's real channels (their Telegram chat, email) for testing without asking first. Use the fake Telegram client (`FakeTelegram` in `tests/aoa_helpers.py`) by default.
 
 ## Droid (Factory) only
 
