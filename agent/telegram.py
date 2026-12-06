@@ -20,6 +20,7 @@ from typing import Any, Protocol
 import psycopg
 
 from agent import budget, config, db
+from agent.fetch import tls_context
 
 log = logging.getLogger(__name__)
 
@@ -59,7 +60,7 @@ class TelegramClient:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout_s) as resp:
+            with urllib.request.urlopen(request, timeout=timeout_s, context=tls_context()) as resp:
                 body = json.loads(resp.read())
         except urllib.error.HTTPError as exc:
             try:

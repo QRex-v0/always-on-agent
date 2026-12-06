@@ -13,6 +13,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
+    { name = "certifi" },
     { name = "fastapi" },
     { name = "openai" },
     { name = "psycopg", extra = ["binary"] },
@@ -32,6 +33,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=0.40" },
+    { name = "certifi", specifier = ">=2026.11.20" },
     { name = "fastapi", specifier = ">=0.165.2" },
     { name = "openai", specifier = ">=1.50" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },

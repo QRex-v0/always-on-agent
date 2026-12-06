@@ -23,6 +23,8 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+import certifi
+
 from agent import config
 
 MAX_REDIRECTS = 5
@@ -96,9 +98,14 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         self.sock = socket.create_connection((self._ip, self.port), self.timeout)
 
 
+def tls_context() -> ssl.SSLContext:
+    # uv's standalone Python has no system CA store on macOS; use certifi's bundle.
+    return ssl.create_default_context(cafile=certifi.where())
+
+
 def open_connection(scheme: str, ip: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
     if scheme == "https":
-        return _PinnedHTTPSConnection(ip, host, port, timeout, ssl.create_default_context())
+        return _PinnedHTTPSConnection(ip, host, port, timeout, tls_context())
     return _PinnedHTTPConnection(ip, host, port, timeout)
 
 
@@ -223,9 +230,12 @@ class _TextExtractor(HTMLParser):
         self.parts: list[str] = []
         self.title: list[str] = []
         self._skip = 0
+        self._pre = 0
         self._in_title = False
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag == "pre":
+            self._pre += 1
         if tag == "title":
             self._in_title = True
         elif tag in _SKIP:
@@ -238,6 +248,8 @@ class _TextExtractor(HTMLParser):
             self.parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "pre":
+            self._pre = max(0, self._pre - 1)
         if tag == "title":
             self._in_title = False
         elif tag in _SKIP:
@@ -249,7 +261,8 @@ class _TextExtractor(HTMLParser):
         if self._in_title:
             self.title.append(data)
         elif not self._skip:
-            self.parts.append(data)
+            # Outside <pre>, a line break in the source is just a space.
+            self.parts.append(data if self._pre else re.sub(r"\s+", " ", data))
 
 
 def html_to_text(html: str) -> str:

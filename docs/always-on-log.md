@@ -75,3 +75,26 @@ Times are local (PST). Newest phase last.
 - Tests: `tests/test_schedules.py` (21). Exactly-once: 30 due schedules, 2 threads with their own connections
   ticking 3 at a time behind a barrier; result 30 runs, 30 events, both threads fired some. A second test runs
   the real `run_scheduler` loop twice. Each was run 3 times.
+
+## Phase 4: fetch (16:41-16:47)
+
+- `agent/fetch.py` uses only the stdlib `http.client`. Each hop: http/https only, no credentials, host on
+  `FETCH_ALLOWED_DOMAINS` (subdomains included), resolve, refuse if any address is not public
+  (`ip.is_global` and not multicast, IPv4-mapped/6to4/Teredo unwrapped), then connect to the address that was
+  checked, with the hostname kept for `Host`, SNI, and certificate checks. A DNS answer that changes between the
+  check and the connect therefore has no effect. Redirects are followed by hand (5 max), and every hop is
+  re-checked.
+- One overall deadline (10 s), body capped at 2 MB (marked `truncated`), text types only. HTML goes through
+  `html.parser`: script/style/head dropped, block tags become line breaks, title kept. The output header carries
+  `sha256_16` of the text, so a change check can compare one line.
+- `kind='env'` (read-only, safe to repeat on retry).
+- Stuck: the first real HTTPS fetch failed with `CERTIFICATE_VERIFY_FAILED`. uv's standalone Python on macOS has
+  no system CA store, and the Telegram client (urllib) had the same problem. Both now use certifi's bundle;
+  certifi was already in the lock file through httpx and is now a direct dependency.
+- Checked against the real network: `https://example.com/` and `http://example.com/` (200, 174 chars); bot
+  `getMe` works.
+- Tests: `tests/test_fetch.py` (30): refuses 127.0.0.1, localhost (real resolver), 10.x, 169.254.169.254,
+  ::1, ::ffff:127.0.0.1, 100.64/10, a public name that resolves to 10.1.2.3, a name with one public and one
+  loopback answer, and redirects into 169.254.169.254, into a private-resolving name, into 127.0.0.1:5432, and
+  off the allowlist. Real sockets against a local server (loopback allowed only through the test's injected
+  check): Host header, byte cap, 0.5 s timeout.
