@@ -22,7 +22,7 @@ Times are local (PST). Newest phase last.
 - `ALLOWED_EMAILS` is empty in `.env` (checked by count only), so the demo runs on the dev database
   (`agent dev`, user `dev@localhost`), where the web Activity view can be opened too.
 
-## Phase 1: Telegram channel + host-tool plumbing (16:24-16:33)
+## Phase 1: Telegram channel + host-tool plumbing (16:25-16:35)
 
 - `agent/telegram.py`: `TelegramClient` (stdlib urllib; the token is in every URL, so errors never include it),
   link codes (8 chars, 10 min, only the sha256 is stored), `handle_update`, `poll_once`, `run_poller`
@@ -41,7 +41,7 @@ Times are local (PST). Newest phase last.
 - CLI: `agent telegram link [--user EMAIL] [--dev]`, `agent telegram run [--dev]`; `agent dev` also starts the
   poller when `TELEGRAM_BOT_TOKEN` is set, and sets `AGENT_DEV_MODE=1` for its children.
 
-## Phase 2: notify (16:33-16:36)
+## Phase 2: notify (16:35-16:37, commit fb3b85e 16:36:57)
 
 - `kind='external'`, idempotency key `notify:{event_id}:{n}` (n-th notify of the turn). `db.log_external_intent`:
   - key free: this call sends;
@@ -52,7 +52,7 @@ Times are local (PST). Newest phase last.
   under a per-user advisory lock, and the row is marked `done` inside that lock.
 - Tests: `tests/test_telegram.py` (7), `tests/test_notify.py` (5). Full suite without Firecracker: 151 passed.
 
-## Phase 3: schedules (16:36-16:41)
+## Phase 3: schedules (16:37-16:39; code written in phase 1, tests here; commit 0ae86e5 16:38:37)
 
 - `agent/schedules.py`: a 5-field cron parser (numbers, names, ranges, steps, lists; standard day-of-month OR
   day-of-week rule) and fixed intervals. `create` enforces exactly one of cron/interval, a minimum of 15 min
@@ -76,7 +76,7 @@ Times are local (PST). Newest phase last.
   ticking 3 at a time behind a barrier; result 30 runs, 30 events, both threads fired some. A second test runs
   the real `run_scheduler` loop twice. Each was run 3 times.
 
-## Phase 4: fetch (16:41-16:47)
+## Phase 4: fetch (16:39-16:41, commit eed4f46 16:41:05)
 
 - `agent/fetch.py` uses only the stdlib `http.client`. Each hop: http/https only, no credentials, host on
   `FETCH_ALLOWED_DOMAINS` (subdomains included), resolve, refuse if any address is not public
@@ -99,7 +99,7 @@ Times are local (PST). Newest phase last.
   off the allowlist. Real sockets against a local server (loopback allowed only through the test's injected
   check): Host header, byte cap, 0.5 s timeout.
 
-## Phase 5: web Activity view (16:47-16:55)
+## Phase 5: web Activity view (16:41-16:44, commit 5f84350 16:44:15)
 
 - `GET /api/activity` returns the user's schedules and a timeline for the last 7 days, newest first:
   - scheduled runs, with status (done / failed / skipped: over budget / skipped: previous run still going) and the
@@ -118,3 +118,42 @@ Times are local (PST). Newest phase last.
   appears live, with no new notification), deletes the schedule through the dialog, and follows
   "Open conversation" back to the chat. Screenshots at 1024 px and 390 px (phone; no horizontal scroll) were
   checked by eye.
+
+## Phase 6: live demo over Telegram (18:51-19:20)
+
+Setup: `FETCH_ALLOWED_DOMAINS=trycloudflare.com uv run agent dev` (dev database, `AGENT_DEV_MODE=1`, so 5-minute
+schedules are allowed; web app, Docker worker, and Telegram poller). The test page is a local
+`python -m http.server` on 127.0.0.1:8799 serving only `/tmp/aoa-demo-page/`, made public through a Cloudflare
+quick tunnel (no account). The SSRF guard was not loosened: the worker fetched the public tunnel address.
+The first tunnel request failed with HTTP 429 from Cloudflare; a retry 15 s later worked.
+
+| Time     | What happened |
+|----------|---------------|
+| 18:53:19 | `agent telegram link --dev` printed a one-time code |
+| 18:55:03 | Internet scanners found the tunnel within 3 min and asked for `/.env`, `/agent/config.py`, `/NOTES.md`; all 404, because only the demo directory was served |
+| 18:58:25 | User sent the code; chat linked, confirmation sent 18:58:26 |
+| 18:58:46 | User: "every 5 minutes, check <tunnel URL> and tell me only if it changed" → event 8 (Telegram) |
+| 18:59:00 | Turn done in 3 model calls; the agent created schedule #1 (every 5 min, its own conversation, baseline hash 02d130522ee13c1d in the task text); reply delivered on Telegram |
+| 19:04:11 | Run 1 (due 19:03:55): fetch, hash unchanged, no notify; done 19:04:17 |
+| 19:09:11 | Run 2: unchanged, no notify; done 19:09:18 |
+| 19:09:20 | Page changed: "Status: degraded performance in the EU region / Version: 2" |
+| 19:10:34 | `getUpdates` connection reset by peer; the poller retried after 1 s |
+| 19:14:11 | Run 3: fetch, new hash e6e66306a871df92 |
+| 19:14:20 | notify sent ("The watched status page changed. Baseline: … Now: …"), Telegram message_id 1227: **5 min 0 s after the change, within one interval** |
+| 19:19:12 | Run 4: same hash as the one stored in the sandbox, no notify; done 19:19:18 |
+| 19:19:49 | Schedule deleted through the web Activity view (Playwright click + confirm), so the demo stops spending; screenshot in `docs/img/always-on-activity.png` |
+| 19:20:16 | Dev stack, tunnel, and page server stopped |
+
+Numbers from the dev database:
+- Telegram turn: $0.0242, 3 model calls.
+- Scheduled runs: $0.0120, $0.0151, $0.0297 (the run that notified), and $0.0222. Each took 6-13 s, with 2-3 model
+  calls and a sandbox wake of about 300 ms (create 364 ms the first time, then start).
+- Notifications sent: 1 (`action_log` rows with tool `notify`, status `done`, and an idempotency key).
+- Telegram outbox: link confirmation and one answer only. Scheduled answers were not sent.
+- Due time to claim: about 17 s, because the scheduler ticks every 20 s.
+
+Observations:
+- The model wrote its change-tracking plan into the schedule task, keeping the hash in the scheduled
+  conversation's own sandbox (`/workspace/.watch/last_hash`). Run 4 read the hash that run 3 stored.
+- Each scheduled run costs 1-3 cents with history included. The scheduled conversation's history grows every
+  run, so a long-running watch needs context compaction (BACKLOG).
