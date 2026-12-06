@@ -194,6 +194,7 @@ def process_one(
             history=history,
             observer=ActionLogObserver(conn, event, lease_s, ctx, host_tools),
             host_tools=host_tools,
+            environment_note=schedules.environment_note(conn, event),
         )
         answer = result.final_answer or f"(No answer: the turn stopped at {result.stop_reason}.)"
         db.complete_event(

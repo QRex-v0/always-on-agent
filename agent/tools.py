@@ -85,7 +85,9 @@ def build(ctx: ToolContext) -> list[HostTool]:
                 f"{config.SCHEDULE_TIMEZONE}). Minimum interval {config.SCHEDULE_MIN_INTERVAL_MIN} min; at most "
                 f"{config.MAX_SCHEDULES_PER_USER} schedules per user. Each run is a new turn with the task as its "
                 "message; its final answer is not sent to the user, so the task should say when to use notify. "
-                "conversation: 'new' (default) runs it in its own conversation; 'current' runs it here. "
+                "conversation: 'new' (default) runs it in its own conversation, with its own sandbox, so files "
+                "saved here are not visible to the runs: put everything a run needs in the task. 'current' runs "
+                "it here, with this conversation's files. "
                 "This only asks: the user must approve it in Telegram before the schedule exists."
             ),
             input_schema={

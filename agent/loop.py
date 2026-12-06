@@ -106,10 +106,15 @@ class HostTool:
         return {"name": self.name, "description": self.description, "input_schema": self.input_schema}
 
 
-def build_system_prompt(sandbox: Sandbox, host_tools: list[HostTool] | None = None) -> str:
+def build_system_prompt(
+    sandbox: Sandbox, host_tools: list[HostTool] | None = None, environment_note: str | None = None
+) -> str:
     # The Environment block goes first: it is fixed per sandbox, so the prompt
     # prefix stays identical across turns and can be served from the prompt cache.
-    prompt = f"{sandbox.environment()}\n\n{SYSTEM_PROMPT}"
+    environment = sandbox.environment()
+    if environment_note:
+        environment += "\n" + environment_note
+    prompt = f"{environment}\n\n{SYSTEM_PROMPT}"
     if host_tools:
         prompt += "\n\n" + HOST_TOOLS_PROMPT.format(names=", ".join(t.name for t in host_tools))
     return prompt
@@ -166,6 +171,7 @@ def run(
     history: list[dict[str, Any]] | None = None,
     observer: TurnObserver | None = None,
     host_tools: list[HostTool] | None = None,
+    environment_note: str | None = None,
 ) -> RunResult:
     run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}"
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -173,7 +179,7 @@ def run(
 
     messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": task}]
     first_new = len(messages) - 1
-    system = build_system_prompt(sandbox, host_tools)
+    system = build_system_prompt(sandbox, host_tools, environment_note)
     host = {t.name: t for t in host_tools or []}
     tools = [*TOOLS, *(t.schema() for t in host.values())]
     total_in = total_out = 0

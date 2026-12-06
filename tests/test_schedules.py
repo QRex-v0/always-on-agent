@@ -276,3 +276,31 @@ def test_schedule_tools(conn, tmp_path, monkeypatch):
     assert schedules.list_for(conn, ALICE) == [] and rows[2]["result"] == "no schedules"
     (req,) = conn.execute("SELECT * FROM schedule_requests").fetchall()
     assert (req["status"], req["conversation_id"], req["interval_s"]) == ("pending", None, 900)  # 'new' is the default
+
+def test_scheduled_run_is_told_what_it_can_see(conn, tmp_path):
+    chat_conversation = link_chat(conn, 4141, ALICE)
+    creator = db.enqueue(conn, chat_conversation, "watch it")
+    conn.execute("UPDATE events SET status = 'done' WHERE id = %s", (creator,))
+    add_conversation(conn, "w-sched", ALICE, "Scheduled: watch")
+    elsewhere = schedules.create(conn, ALICE, "w-sched", "watch", interval_minutes=15, created_by_event=creator)
+    here = schedules.create(conn, ALICE, chat_conversation, "here", interval_minutes=15, created_by_event=creator)
+    conn.execute("UPDATE schedules SET next_due_at = now() - interval '1 second'")
+    schedules.tick(conn)
+
+    systems = {}
+    for _ in range(2):
+        llm = FakeLLM([make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn")])
+        event = process_one(conn, LocalSandbox(tmp_path / "ws", require_approval=False), llm, runs_dir=tmp_path)
+        systems[event["schedule_id"]] = llm.systems[0]
+    environment, _, rest = systems[elsewhere["id"]].partition("You are")
+    assert f"Scheduled run of schedule #{elsewhere['id']}" in environment
+    assert '"Scheduled: watch" (w-sched)' in environment
+    assert f'created in another conversation, "Telegram" ({chat_conversation})' in environment
+    assert "not visible here" in environment
+    assert "created in this conversation, so its files are here" in systems[here["id"]]
+
+    # An ordinary turn gets no such note.
+    db.enqueue(conn, chat_conversation, "hi")
+    llm = FakeLLM([make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn")])
+    process_one(conn, LocalSandbox(tmp_path / "ws", require_approval=False), llm, runs_dir=tmp_path)
+    assert "Scheduled run" not in llm.systems[0]

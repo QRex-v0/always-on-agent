@@ -261,3 +261,17 @@ an unknown delivery in the page, and checks that another user gets 404 and a bad
 - Tests (2 new in `tests/test_telegram.py`): after 5 wrong codes the right code is ignored and stays usable; another
   chat can still link with it; plain text does not count; an hour later the capped chat can link. With the cap check
   removed, the first test fails.
+
+## Phase 10: scheduled runs know what they can see (19:52)
+
+- The case: the model in the Telegram conversation saves a baseline file, then creates a schedule with the
+  default `conversation='new'`. The runs use the new conversation's own sandbox, so the file is not there.
+- `schedules.environment_note` adds lines to the Environment block of scheduled runs only. They name the
+  conversation and sandbox the run uses, say the working directory holds only that conversation's files, and say
+  where the schedule was created. If that was another conversation, its files and sandbox are not visible, and the
+  model is told not to look for them. The note has no due time, so it is identical on every run of a schedule and
+  the prompt prefix stays cacheable.
+- The `schedule_create` description now says the same before the schedule exists: with 'new', put everything a run
+  needs in the task.
+- Test: `test_scheduled_run_is_told_what_it_can_see` covers a schedule in another conversation, one in the creating
+  conversation, and an ordinary turn (no note).

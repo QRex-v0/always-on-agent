@@ -233,6 +233,39 @@ def delete(conn: psycopg.Connection, owner_email: str, schedule_id: int) -> bool
     return row is not None
 
 
+def environment_note(conn: psycopg.Connection, event: dict[str, Any]) -> str | None:
+    """What a scheduled run can see, for the Environment block. None for other turns.
+
+    It names no due time, so it is the same on every run and the prompt prefix stays cacheable.
+    """
+    if event.get("source") != "schedule" or event.get("schedule_id") is None:
+        return None
+    row = conn.execute(
+        """SELECT s.id, s.conversation_id, v.title, c.conversation_id AS creator_conversation, cv.title AS creator_title
+             FROM schedules s LEFT JOIN conversations v ON v.id = s.conversation_id
+             LEFT JOIN events c ON c.id = s.created_by_event
+             LEFT JOIN conversations cv ON cv.id = c.conversation_id
+            WHERE s.id = %s""",
+        (event["schedule_id"],),
+    ).fetchone()
+    if row is None:
+        return None
+    here = f'"{row["title"]}" ({row["conversation_id"]})' if row["title"] else row["conversation_id"]
+    lines = [
+        f"- Scheduled run of schedule #{row['id']}. It runs in conversation {here}, in that conversation's own "
+        "sandbox: the working directory holds only files saved by earlier turns of this conversation.",
+    ]
+    creator = row["creator_conversation"]
+    if creator and creator != row["conversation_id"]:
+        made = f'"{row["creator_title"]}" ({creator})' if row["creator_title"] else creator
+        lines.append(f"- The schedule was created in another conversation, {made}. Its files and sandbox are not "
+                     "visible here; do not look for files saved there.")
+    elif creator:
+        lines.append("- The schedule was created in this conversation, so its files are here.")
+    lines.append("- To keep state between runs, save it in this working directory.")
+    return "\n".join(lines)
+
+
 def payload_for(row: dict[str, Any], due_at: datetime) -> str:
     local = due_at.astimezone(ZoneInfo(config.SCHEDULE_TIMEZONE))
     return (
