@@ -327,3 +327,30 @@ def test_local_sandbox_system_prompt_uses_host_environment(tmp_path):
     llm = FakeLLM([make_response(TextBlock(type="text", text="ok"), stop_reason="end_turn")])
     run("hi", sandbox, llm, runs_dir=tmp_path / "runs")
     assert llm.systems[0].startswith(sandbox.environment() + "\n\n")
+
+def test_history_thinking_is_dropped_but_current_turn_thinking_is_kept(tmp_path):
+    from anthropic.types import ThinkingBlock
+
+    history = [
+        {"role": "user", "content": "earlier"},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "old", "signature": "sig-old"},
+                                          {"type": "text", "text": "earlier answer"}]},
+        {"role": "user", "content": "more"},
+        {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "x"}]},
+    ]
+    thinking = ThinkingBlock(type="thinking", thinking="now", signature="sig-now")
+    llm = FakeLLM([
+        make_response(thinking, ToolUseBlock(type="tool_use", id="t1", name="bash", input={"command": "true"}),
+                      stop_reason="tool_use"),
+        make_response(TextBlock(type="text", text="done"), stop_reason="end_turn"),
+    ])
+    result = run("next", LocalSandbox(tmp_path / "ws", require_approval=False), llm, runs_dir=tmp_path,
+                 history=history)
+    assert result.final_answer == "done"
+    first, second = llm.calls
+    sent = json.dumps(first)
+    assert "sig-old" not in sent and "redacted_thinking" not in sent
+    assert first[1]["content"] == [{"type": "text", "text": "earlier answer"}]
+    assert first[3]["content"] == [{"type": "text", "text": "(no text)"}]
+    assert "sig-now" in json.dumps(second)  # the current turn's tool loop keeps its own thinking
+    assert history[1]["content"][0]["signature"] == "sig-old"  # the caller's history is not modified

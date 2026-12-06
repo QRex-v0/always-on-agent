@@ -162,6 +162,27 @@ class TurnObserver(Protocol):
     def after_tool(self, step: StepInfo, result: dict[str, Any]) -> None: ...
 
 
+def _history_without_thinking(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Earlier turns, minus their thinking blocks.
+
+    A thinking block's signature is bound to the system prompt and tools it was made with, so the API
+    rejects it once a tool description changes. Thinking from finished turns is not needed: only the
+    current turn's tool-use loop must send its own thinking back, and that stays untouched.
+    """
+    out = []
+    for message in history:
+        content = message.get("content")
+        if message.get("role") == "assistant" and isinstance(content, list):
+            kept = [b for b in content if not (isinstance(b, dict) and b.get("type") in _THINKING_TYPES)]
+            if len(kept) != len(content):
+                message = {**message, "content": kept or [{"type": "text", "text": "(no text)"}]}
+        out.append(message)
+    return out
+
+
+_THINKING_TYPES = ("thinking", "redacted_thinking")
+
+
 def run(
     task: str,
     sandbox: Sandbox,
@@ -177,7 +198,7 @@ def run(
     runs_dir.mkdir(parents=True, exist_ok=True)
     transcript_path = runs_dir / f"{run_id}.jsonl"
 
-    messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": task}]
+    messages: list[dict[str, Any]] = [*_history_without_thinking(history or []), {"role": "user", "content": task}]
     first_new = len(messages) - 1
     system = build_system_prompt(sandbox, host_tools, environment_note)
     host = {t.name: t for t in host_tools or []}
