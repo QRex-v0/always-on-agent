@@ -145,16 +145,10 @@ def _next_due(row: dict[str, Any], now: datetime) -> datetime:
     return cron_next(parse_cron(row["cron"]), now)
 
 
-def create(
-    conn: psycopg.Connection,
-    owner_email: str,
-    conversation_id: str,
-    task: str,
-    *,
-    cron: str | None = None,
-    interval_minutes: int | None = None,
-    created_by_event: int | None = None,
-) -> dict[str, Any]:
+def check(
+    conn: psycopg.Connection, task: str, *, cron: str | None = None, interval_minutes: int | None = None
+) -> tuple[str, str | None, int | None, datetime]:
+    """Validate a schedule spec. Returns (task, cron, interval_s, first_due_at)."""
     task = (task or "").strip()
     if not task:
         raise ScheduleError("the task is empty")
@@ -170,29 +164,43 @@ def create(
         gap = cron_min_gap(parsed, now)
         if gap is not None and gap < timedelta(minutes=minimum):
             raise ScheduleError(f"this cron fires every {int(gap.total_seconds() // 60)} min; the minimum is {minimum} min")
-        first_due = cron_next(parsed, now)
-        interval_s = None
-    else:
-        if not isinstance(interval_minutes, int) or isinstance(interval_minutes, bool):
-            raise ScheduleError("interval_minutes must be a whole number")
-        if interval_minutes < minimum:
-            raise ScheduleError(f"the minimum interval is {minimum} min")
-        if interval_minutes > 60 * 24 * 31:
-            raise ScheduleError("the maximum interval is 31 days")
-        interval_s = interval_minutes * 60
-        first_due = now + timedelta(seconds=interval_s)
+        return task, cron, None, cron_next(parsed, now)
+    if not isinstance(interval_minutes, int) or isinstance(interval_minutes, bool):
+        raise ScheduleError("interval_minutes must be a whole number")
+    if interval_minutes < minimum:
+        raise ScheduleError(f"the minimum interval is {minimum} min")
+    if interval_minutes > 60 * 24 * 31:
+        raise ScheduleError("the maximum interval is 31 days")
+    return task, None, interval_minutes * 60, now + timedelta(minutes=interval_minutes)
+
+
+def check_room(conn: psycopg.Connection, owner_email: str) -> None:
+    count = conn.execute(
+        "SELECT count(*) AS n FROM schedules WHERE owner_email = %s AND deleted_at IS NULL", (owner_email,)
+    ).fetchone()["n"]
+    if count >= config.MAX_SCHEDULES_PER_USER:
+        raise ScheduleError(
+            f"you already have {count} schedules, the maximum; delete one first (schedule_list shows them)"
+        )
+
+
+def create(
+    conn: psycopg.Connection,
+    owner_email: str,
+    conversation_id: str,
+    task: str,
+    *,
+    cron: str | None = None,
+    interval_minutes: int | None = None,
+    created_by_event: int | None = None,
+) -> dict[str, Any]:
+    task, cron, interval_s, first_due = check(conn, task, cron=cron, interval_minutes=interval_minutes)
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"aoa-schedules:{owner_email}",))
         owner = budget.conversation_owner(conn, conversation_id)
         if owner != owner_email:
             raise ScheduleError(f"conversation {conversation_id} not found")
-        count = conn.execute(
-            "SELECT count(*) AS n FROM schedules WHERE owner_email = %s AND deleted_at IS NULL", (owner_email,)
-        ).fetchone()["n"]
-        if count >= config.MAX_SCHEDULES_PER_USER:
-            raise ScheduleError(
-                f"you already have {count} schedules, the maximum; delete one first (schedule_list shows them)"
-            )
+        check_room(conn, owner_email)
         row = conn.execute(
             """INSERT INTO schedules (owner_email, conversation_id, cron, interval_s, task, next_due_at, created_by_event)
                VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *""",
@@ -252,6 +260,21 @@ def budget_notice(conn: psycopg.Connection, owner_email: str, message: str) -> i
     )
 
 
+def expire_requests(conn: psycopg.Connection) -> int:
+    """Reject schedule change requests nobody answered in time, and tell their owners."""
+    with conn.transaction():
+        rows = conn.execute(
+            """UPDATE schedule_requests SET status = 'expired', decided_at = now(), result = 'no answer in time'
+                WHERE status = 'pending' AND expires_at <= now() RETURNING id, chat_id, owner_email"""
+        ).fetchall()
+        for row in rows:
+            telegram.queue_message(
+                conn, row["chat_id"], f"Schedule change request #{row['id']} got no answer in time, so it was rejected.",
+                kind="info", owner_email=row["owner_email"], idem_key=f"schedreq-expired:{row['id']}",
+            )
+    return len(rows)
+
+
 def tick(conn: psycopg.Connection, limit: int = 50) -> list[tuple[int, datetime, str]]:
     """Fire every due schedule once. Returns (schedule_id, due_at, outcome) for each firing."""
     fired: list[tuple[int, datetime, str]] = []
@@ -307,6 +330,7 @@ def run_scheduler(
         try:
             if conn is None or conn.closed:
                 conn = db.connect(database_url)
+            expire_requests(conn)
             for schedule_id, due, outcome in tick(conn):
                 log.info("schedule %s due %s: %s", schedule_id, due.isoformat(), outcome)
             if api is not None:

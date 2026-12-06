@@ -5,15 +5,18 @@ notify, schedule_create and schedule_delete are 'external': each call is keyed
 reaches the same call finds the earlier action_log row and returns its result instead of
 acting again, so a notification is never sent twice for one turn.
 fetch and schedule_list only read, so a retry may run them again ('env').
+schedule_create and schedule_delete only file a request that the user approves in Telegram (agent.approvals).
+A fetch marks the turn tainted with the host it read.
 """
 
 import logging
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import psycopg
 
-from agent import budget, config, schedules, telegram
+from agent import approvals, budget, config, schedules, telegram
 from agent.fetch import fetch as fetch_url
 from agent.loop import HostTool
 
@@ -36,10 +39,14 @@ class ToolContext:
     action_ids: dict[str, int] = field(default_factory=dict)
     replays: dict[str, dict[str, Any]] = field(default_factory=dict)
     external_calls: dict[str, int] = field(default_factory=dict)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    # Hosts whose fetch results are in this turn's context (approval messages name them).
+    tainted: set[str] = field(default_factory=set)
 
 
 def build(ctx: ToolContext) -> list[HostTool]:
     ctx.owner = budget.conversation_owner(ctx.conn, ctx.event["conversation_id"])
+    ctx.tainted |= initial_taint(ctx.conn, ctx.event, ctx.history)
     return [
         HostTool(
             name="fetch",
@@ -54,7 +61,7 @@ def build(ctx: ToolContext) -> list[HostTool]:
                 "required": ["url"],
             },
             kind="env",
-            run=lambda args, call_id: fetch_url(str(args.get("url", ""))).render(),
+            run=lambda args, call_id: _fetch(ctx, args),
         ),
         HostTool(
             name="notify",
@@ -77,7 +84,8 @@ def build(ctx: ToolContext) -> list[HostTool]:
                 f"{config.SCHEDULE_TIMEZONE}). Minimum interval {config.SCHEDULE_MIN_INTERVAL_MIN} min; at most "
                 f"{config.MAX_SCHEDULES_PER_USER} schedules per user. Each run is a new turn with the task as its "
                 "message; its final answer is not sent to the user, so the task should say when to use notify. "
-                "conversation: 'new' (default) runs it in its own conversation; 'current' runs it here."
+                "conversation: 'new' (default) runs it in its own conversation; 'current' runs it here. "
+                "This only asks: the user must approve it in Telegram before the schedule exists."
             ),
             input_schema={
                 "type": "object",
@@ -101,7 +109,7 @@ def build(ctx: ToolContext) -> list[HostTool]:
         ),
         HostTool(
             name="schedule_delete",
-            description="Delete one of the user's schedules by id.",
+            description="Ask to delete one of the user's schedules by id. The user must approve it in Telegram first.",
             input_schema={
                 "type": "object",
                 "properties": {"schedule_id": {"type": "integer"}},
@@ -166,39 +174,31 @@ def _notify(ctx: ToolContext, args: dict[str, Any], call_id: str) -> str:
 
 def _schedule_create(ctx: ToolContext, args: dict[str, Any]) -> str:
     owner = _require_owner(ctx)
-    task = str(args.get("task", ""))
     where = str(args.get("conversation") or "new").strip().lower()
-    interval = args.get("interval_minutes")
-    cron = args.get("cron")
     if where not in ("new", "current"):
         raise ToolError("conversation must be 'new' or 'current'")
-    conn = ctx.conn
-    with conn.transaction():
-        conversation_id = ctx.event["conversation_id"]
-        if where == "new":
-            conversation_id = _new_conversation(conn, owner, task)
-        try:
-            row = schedules.create(
-                conn, owner, conversation_id, task,
-                cron=cron or None,
-                interval_minutes=interval,
-                created_by_event=ctx.event["id"],
-            )
-        except schedules.ScheduleError as exc:
-            raise ToolError(str(exc)) from None
-    return (f"created schedule #{row['id']}: {schedules.describe(row)}, first run {row['next_due_at'].isoformat()}, "
-            f"conversation {conversation_id}")
+    try:
+        req = approvals.request_create(
+            ctx.conn, owner, ctx.event, str(args.get("task", "")),
+            cron=args.get("cron") or None, interval_minutes=args.get("interval_minutes"),
+            conversation_id=ctx.event["conversation_id"] if where == "current" else None,
+            tainted_domains=sorted(ctx.tainted),
+        )
+    except approvals.ApprovalError as exc:
+        raise ToolError(str(exc)) from None
+    _deliver_soon(ctx, req)
+    return (f"approval requested (request #{req['id']}): the schedule ({schedules.describe(req)}) is NOT active. "
+            f"The user was asked in Telegram to approve or reject it; no answer in {approvals.APPROVAL_TTL_H} h "
+            "means rejected. Do not ask again unless the user says so.")
 
 
-def _new_conversation(conn: psycopg.Connection, owner: str, task: str) -> str:
-    from agent.web import store
-
-    conversation_id = store.new_conversation_id()
-    conn.execute(
-        "INSERT INTO conversations (id, owner_email, title) VALUES (%s, %s, %s)",
-        (conversation_id, owner, store.make_title(f"Scheduled: {task}")),
-    )
-    return conversation_id
+def _deliver_soon(ctx: ToolContext, req: dict[str, Any]) -> None:
+    if ctx.telegram_api is None or req.get("outbox_id") is None:
+        return  # the poller or the scheduler sends it
+    try:
+        telegram.deliver_pending(ctx.conn, ctx.telegram_api, only_id=req["outbox_id"])
+    except (psycopg.Error, telegram.TelegramError) as exc:
+        log.warning("approval request %s: send failed, left queued: %s", req["id"], exc)
 
 
 def _schedule_list(ctx: ToolContext) -> str:
@@ -217,6 +217,57 @@ def _schedule_delete(ctx: ToolContext, args: dict[str, Any]) -> str:
         schedule_id = int(args.get("schedule_id"))
     except (TypeError, ValueError):
         raise ToolError("schedule_id must be a number") from None
-    if not schedules.delete(ctx.conn, _require_owner(ctx), schedule_id):
-        raise ToolError(f"schedule #{schedule_id} not found")
-    return f"deleted schedule #{schedule_id}"
+    try:
+        req = approvals.request_delete(ctx.conn, _require_owner(ctx), ctx.event, schedule_id, sorted(ctx.tainted))
+    except approvals.ApprovalError as exc:
+        raise ToolError(str(exc)) from None
+    _deliver_soon(ctx, req)
+    return (f"approval requested (request #{req['id']}): schedule #{schedule_id} is NOT deleted yet. The user was "
+            f"asked in Telegram to approve or reject; no answer in {approvals.APPROVAL_TTL_H} h means rejected.")
+
+
+def _fetch(ctx: ToolContext, args: dict[str, Any]) -> str:
+    url = str(args.get("url", ""))
+    # Tainted before the request: even an error can carry text chosen by the server (a redirect target).
+    _taint(ctx, _host(url))
+    result = fetch_url(url)
+    _taint(ctx, _host(result.url))
+    return result.render()
+
+
+def _host(url: str) -> str | None:
+    try:
+        host = urlsplit(url.strip()).hostname
+    except ValueError:
+        return None
+    return host.rstrip(".").lower() if host else None
+
+
+def _taint(ctx: ToolContext, host: str | None) -> None:
+    if host is None or host in ctx.tainted:
+        return
+    ctx.tainted.add(host)
+    ctx.conn.execute(
+        """UPDATE events SET tainted_domains = ARRAY(SELECT DISTINCT d FROM unnest(tainted_domains || %s::text[]) d
+                                                      ORDER BY d) WHERE id = %s""",
+        ([host], ctx.event["id"]),
+    )
+
+
+def initial_taint(conn: psycopg.Connection, event: dict[str, Any], history: list[dict[str, Any]]) -> set[str]:
+    """Domains whose fetch results are already in the turn's context: its history, and earlier attempts."""
+    hosts: set[str] = set()
+    for message in history:
+        content = message.get("content")
+        if message.get("role") != "assistant" or not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "fetch":
+                if host := _host(str((block.get("input") or {}).get("url", ""))):
+                    hosts.add(host)
+    rows = conn.execute(
+        """SELECT DISTINCT unnest(tainted_domains) AS d FROM events
+            WHERE conversation_id = %s AND (status = 'done' OR id = %s)""",
+        (event["conversation_id"], event["id"]),
+    ).fetchall()
+    return hosts | {r["d"] for r in rows}

@@ -169,3 +169,35 @@ Cleanup check after the correction:
   still have answered the linked chat during that window.
 - Lesson: `agent dev` starts its children in their own process groups, so stopping a demo means killing the
   process trees by PID or process group and then checking with `lsof` and `pgrep`, not killing the launcher's shell.
+
+## Phase 7: schedule changes need the user's approval (19:27-19:35)
+
+- `schedule_create` and `schedule_delete` no longer change anything. They check the request (interval, cron,
+  limits, ownership) and file a row in `schedule_requests`, and the turn goes on. The model is told the change is
+  not active. The owner's linked chat gets a message with the task text, interval or cron, target conversation,
+  and the conversation and source (Telegram, web, scheduled run) of the turn that asked, plus Approve / Reject
+  inline buttons.
+- Approval: the poller now also takes `callback_query` updates (`agent/approvals.py`). A press counts only from a
+  private chat that is linked, belongs to the request's owner, and is the chat the request was sent to; the button
+  data also carries a random per-request token. Presses from unlinked chats are dropped without even an answer.
+  Approve applies the change in the same transaction that advances the update offset, so a replayed update
+  cannot apply it twice; the request row is locked, and a second press says "Already approved."
+- Expiry: 24 h. The scheduler marks unanswered requests `expired` and tells the user. A press after
+  `expires_at` marks the request expired even if the sweep has not run yet, so an expired request never applies.
+- Limits: at most 5 pending requests per user, so a turn cannot flood the chat with approval messages. A user with
+  no linked chat gets an error and no request.
+- Taint: `events.tainted_domains`. A fetch adds the requested host before the request (an error message can carry
+  server-chosen text, such as a redirect target) and the final host after redirects. A turn also starts tainted
+  with the hosts of fetch calls in its history and of earlier done turns in the same conversation, because those
+  results are still in its context. Approval messages for a tainted turn say
+  "Warning: requested in a turn that read untrusted content: <domains>".
+- Kept direct: deleting from the web Activity view, which the signed-in user does themselves.
+- Tests: `tests/test_approvals.py` (11): not active until approved (and a double press creates one schedule),
+  reject, presses from unlinked or other users' chats, forged token or group chat ignored, a late press on an
+  expired request, the 24 h sweep, delete needs approval, taint domains in the message (and carried to the next
+  turn), another conversation's taint not counted, no linked chat, pending cap, and a retried turn files once.
+  I checked that the tests catch broken guards: with the unlinked-chat check, the owner/chat check, or the expiry
+  check removed, or with the change applied at filing time, the matching test fails. Full suite: 216 passed,
+  14 skipped (Firecracker excluded).
+- Not done: the Activity view does not list pending requests yet, and there was no live Telegram check of the
+  buttons (FakeTelegram only).

@@ -184,3 +184,33 @@ CREATE TABLE IF NOT EXISTS budget_notices (
 
 -- Activity view and the notify rate limit.
 CREATE INDEX IF NOT EXISTS action_log_tool_idx ON action_log (tool, id) WHERE tool IN ('fetch', 'notify');
+
+-- Turn taint: hosts whose fetch results entered this turn's context. Empty: the turn read no untrusted content.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS tainted_domains TEXT[] NOT NULL DEFAULT '{}';
+-- Inline keyboard sent with the message (approval buttons).
+ALTER TABLE telegram_outbox ADD COLUMN IF NOT EXISTS reply_markup JSONB;
+
+-- Schedule changes asked for by the model. Nothing changes until the owner approves from the chat the
+-- request was sent to; a request not answered by expires_at is rejected.
+CREATE TABLE IF NOT EXISTS schedule_requests (
+    id              BIGSERIAL PRIMARY KEY,
+    owner_email     TEXT NOT NULL,
+    action          TEXT NOT NULL CHECK (action IN ('create', 'delete')),
+    task            TEXT,
+    cron            TEXT,
+    interval_s      INT,
+    conversation_id TEXT,           -- create: where runs go (NULL: a new conversation, made on approval)
+    schedule_id     BIGINT,         -- delete: the target; create: the schedule made on approval
+    event_id        BIGINT REFERENCES events(id),
+    tainted_domains TEXT[] NOT NULL DEFAULT '{}',
+    chat_id         BIGINT NOT NULL,  -- the only chat whose answer counts
+    token           TEXT NOT NULL,    -- part of the button data
+    status          TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'failed')),
+    result          TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at      TIMESTAMPTZ NOT NULL,
+    decided_at      TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS schedule_requests_pending_idx ON schedule_requests (owner_email) WHERE status = 'pending';

@@ -7,7 +7,7 @@ from agent.telegram import TelegramError
 
 ALL_TABLES = (
     "llm_calls, action_log, messages, events, conversations, telegram_link_codes, telegram_chats, "
-    "telegram_state, telegram_outbox, schedules, schedule_runs, budget_notices"
+    "telegram_state, telegram_outbox, schedules, schedule_runs, budget_notices, schedule_requests"
 )
 
 
@@ -23,6 +23,7 @@ class FakeTelegram:
         self.sent: list[dict[str, Any]] = []
         self.updates: list[dict[str, Any]] = []
         self.fail_with: BaseException | None = None
+        self.calls: list[dict[str, Any]] = []  # button answers and edits
 
     def call(self, method: str, params: dict[str, Any], timeout_s: float = 15) -> Any:
         if method == "sendMessage":
@@ -32,6 +33,9 @@ class FakeTelegram:
             return {"message_id": len(self.sent)}
         if method == "getUpdates":
             return [u for u in self.updates if u["update_id"] >= params["offset"]]
+        if method in ("answerCallbackQuery", "editMessageReplyMarkup"):
+            self.calls.append({"method": method, **params})
+            return True
         if method == "getMe":
             return {"username": "test_bot"}
         raise TelegramError(f"unexpected method {method}")
@@ -46,6 +50,13 @@ def message_update(update_id: int, chat_id: int, text: str | None, chat_type: st
     if text is not None:
         message["text"] = text
     return {"update_id": update_id, "message": message}
+
+
+def callback_update(update_id: int, chat_id: int, data: str, chat_type: str = "private") -> dict[str, Any]:
+    """A button press on a message the bot sent to chat_id."""
+    message = {"message_id": 900 + update_id, "chat": {"id": chat_id, "type": chat_type}, "date": 0}
+    return {"update_id": update_id,
+            "callback_query": {"id": f"cq{update_id}", "from": {"id": chat_id}, "message": message, "data": data}}
 
 
 def add_conversation(conn, conversation_id: str, owner: str, title: str = "t") -> str:

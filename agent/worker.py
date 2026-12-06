@@ -183,7 +183,7 @@ def process_one(
             _notify(conn, event, "wake")
             log.info("event %s sandbox %s in %s ms", event["id"], wake.kind, wake.wake_ms)
         history = db.load_history(conn, event["conversation_id"])
-        ctx = tools.ToolContext(conn, event, telegram_api)
+        ctx = tools.ToolContext(conn, event, telegram_api, history=history)
         host_tools = tools.build(ctx)
         result = loop.run(
             event["payload"],

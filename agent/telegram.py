@@ -3,6 +3,7 @@
 - `agent telegram link` stores the sha256 of a one-time code. Sending the code to the bot
   from a private chat links that chat to the user and gives it a dedicated conversation.
 - Only linked private chats are served. Every other update is dropped without a reply.
+- Buttons on approval messages arrive as callback queries (agent.approvals).
 - A message from a linked chat enqueues an event (source='telegram', reply_chat_id=chat).
   The worker writes the final answer to telegram_outbox in the transaction that completes
   the turn; the row is then sent at most once (a crash mid-send leaves it 'unknown').
@@ -18,6 +19,7 @@ import urllib.request
 from typing import Any, Protocol
 
 import psycopg
+from psycopg.types.json import Jsonb
 
 from agent import budget, config, db
 from agent.fetch import tls_context
@@ -108,12 +110,14 @@ def queue_message(
     owner_email: str | None = None,
     event_id: int | None = None,
     idem_key: str | None = None,
+    reply_markup: dict[str, Any] | None = None,
 ) -> int | None:
     """Add a message to the outbox. Returns its id, or None if idem_key was already queued."""
     row = conn.execute(
-        """INSERT INTO telegram_outbox (chat_id, owner_email, kind, text, event_id, idem_key)
-           VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (idem_key) DO NOTHING RETURNING id""",
-        (chat_id, owner_email, kind, _clip(text), event_id, idem_key),
+        """INSERT INTO telegram_outbox (chat_id, owner_email, kind, text, event_id, idem_key, reply_markup)
+           VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (idem_key) DO NOTHING RETURNING id""",
+        (chat_id, owner_email, kind, _clip(text), event_id, idem_key,
+         Jsonb(reply_markup) if reply_markup is not None else None),
     ).fetchone()
     return row["id"] if row else None
 
@@ -123,8 +127,11 @@ def _clip(text: str) -> str:
     return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 20].rstrip() + "\n\n[... truncated]"
 
 
-def send_now(api: TelegramAPI, chat_id: int, text: str) -> dict[str, Any]:
-    return api.call("sendMessage", {"chat_id": chat_id, "text": _clip(text), "disable_web_page_preview": True})
+def send_now(api: TelegramAPI, chat_id: int, text: str, reply_markup: dict[str, Any] | None = None) -> dict[str, Any]:
+    params: dict[str, Any] = {"chat_id": chat_id, "text": _clip(text), "disable_web_page_preview": True}
+    if reply_markup is not None:
+        params["reply_markup"] = reply_markup
+    return api.call("sendMessage", params)
 
 
 def deliver_pending(conn: psycopg.Connection, api: TelegramAPI, *, only_id: int | None = None, limit: int = 20) -> int:
@@ -151,7 +158,7 @@ def deliver_pending(conn: psycopg.Connection, api: TelegramAPI, *, only_id: int 
         if row is None:
             break
         try:
-            send_now(api, row["chat_id"], row["text"])
+            send_now(api, row["chat_id"], row["text"], row["reply_markup"])
         except TelegramError as exc:
             status = "pending" if row["attempts"] < SEND_ATTEMPTS else "failed"
             conn.execute(
@@ -255,22 +262,43 @@ def poll_once(conn: psycopg.Connection, api: TelegramAPI, timeout_s: int = POLL_
     """One getUpdates call. Each update is handled, and the offset advanced, in one transaction."""
     row = conn.execute("SELECT update_offset FROM telegram_state WHERE id = 1").fetchone()
     offset = row["update_offset"] if row else 0
+    from agent import approvals
+
     updates = api.call(
-        "getUpdates", {"offset": offset, "timeout": timeout_s, "allowed_updates": ["message"]},
+        "getUpdates", {"offset": offset, "timeout": timeout_s, "allowed_updates": ["message", "callback_query"]},
         timeout_s=timeout_s + 10,
     )
     for update in updates:
+        answer = None
         with conn.transaction():
-            outcome = handle_update(conn, update)
+            if "callback_query" in update:
+                outcome, answer = approvals.handle_callback(conn, update["callback_query"])
+            else:
+                outcome = handle_update(conn, update)
             conn.execute(
                 """INSERT INTO telegram_state (id, update_offset) VALUES (1, %(o)s)
                    ON CONFLICT (id) DO UPDATE SET update_offset = GREATEST(telegram_state.update_offset, %(o)s)""",
                 {"o": update["update_id"] + 1},
             )
+        if answer is not None:
+            _answer_button(api, update["callback_query"], answer)
         # Never log message text; the chat id is enough to trace an update.
-        chat = ((update.get("message") or {}).get("chat") or {}).get("id")
+        source = update.get("message") or (update.get("callback_query") or {}).get("message") or {}
+        chat = (source.get("chat") or {}).get("id")
         log.info("telegram update %s from chat %s: %s", update.get("update_id"), chat, outcome.split(":", 1)[0])
     return len(updates)
+
+
+def _answer_button(api: TelegramAPI, query: dict[str, Any], text: str) -> None:
+    """Stop the button's spinner and remove the buttons. Best effort: the decision is already stored."""
+    message = query.get("message") or {}
+    try:
+        api.call("answerCallbackQuery", {"callback_query_id": query.get("id"), "text": text[:200]})
+        api.call("editMessageReplyMarkup", {"chat_id": (message.get("chat") or {}).get("id"),
+                                            "message_id": message.get("message_id"),
+                                            "reply_markup": {"inline_keyboard": []}})
+    except TelegramError as exc:
+        log.warning("telegram: could not answer a button press: %s", exc)
 
 
 def run_poller(conn: psycopg.Connection, api: TelegramAPI, stop: threading.Event | None = None) -> None:

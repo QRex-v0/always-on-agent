@@ -251,6 +251,7 @@ def test_scheduled_turn_payload_and_no_auto_reply(conn, tmp_path):
 # The tools, through the worker
 def test_schedule_tools(conn, tmp_path, monkeypatch):
     conversation_id = add_conversation(conn, "w-1", ALICE)
+    link_chat(conn, 6060, ALICE)  # schedule changes are approved in Telegram (test_approvals)
     db.enqueue(conn, conversation_id, "every 15 minutes check example.com")
 
     def call(tool_id, name, args):
@@ -270,8 +271,8 @@ def test_schedule_tools(conn, tmp_path, monkeypatch):
         ("schedule_create", "external", "failed"),
         ("schedule_list", "env", "done"),
     ]
-    assert "minimum interval" in rows[1]["result"]
-    (sched,) = schedules.list_for(conn, ALICE)
-    assert sched["conversation_id"] != conversation_id  # 'new' is the default
-    assert sched["conversation_title"].startswith("Scheduled: check")
-    assert f"#{sched['id']}" in rows[2]["result"]
+    assert "minimum interval" in rows[1]["result"]  # refused before any approval is asked for
+    assert "approval requested" in rows[0]["result"]
+    assert schedules.list_for(conn, ALICE) == [] and rows[2]["result"] == "no schedules"
+    (req,) = conn.execute("SELECT * FROM schedule_requests").fetchall()
+    assert (req["status"], req["conversation_id"], req["interval_s"]) == ("pending", None, 900)  # 'new' is the default
