@@ -1,6 +1,7 @@
 """DockerSandbox tests. They need a running Docker daemon and the sandbox image; otherwise they skip."""
 
 import json
+import os
 import subprocess
 import time
 import uuid
@@ -212,6 +213,51 @@ def test_container_limits_and_no_network(make_sandbox):
 
     probe = sandbox.exec("python -c \"import socket; socket.create_connection(('1.1.1.1', 53), 2)\"")
     assert probe.exit_code != 0
+
+
+@needs_docker
+def test_container_runs_unprivileged(make_sandbox):
+    sandbox = make_sandbox("unpriv")
+    sandbox.ensure_running()
+
+    info = _inspect(sandbox.name)
+    host = info["HostConfig"]
+    assert info["Config"]["User"] == f"{os.getuid()}:{os.getgid()}"
+    assert host["CapDrop"] == ["ALL"] and not host["CapAdd"]
+    assert any(opt.startswith("no-new-privileges") for opt in host["SecurityOpt"] or [])
+    assert host["ReadonlyRootfs"] is True
+    assert host["Privileged"] is False
+
+    status = sandbox.exec("id -u; grep -E '^(CapEff|CapBnd|NoNewPrivs):' /proc/self/status").stdout.split()
+    assert status == [str(os.getuid()), "CapEff:", "0" * 16, "CapBnd:", "0" * 16, "NoNewPrivs:", "1"]
+    assert os.getuid() != 0
+    assert sandbox.exec("touch /etc/x").exit_code != 0  # read-only root filesystem
+    # What commands still need: /tmp, and the workspace both ways.
+    assert sandbox.exec("echo t > /tmp/t && python3 -c 'import tempfile; tempfile.mkdtemp()'").exit_code == 0
+    sandbox.write_file("from-host.txt", "a\n")
+    assert sandbox.exec("sed -i s/a/b/ from-host.txt && echo c > from-container.txt").exit_code == 0
+    assert sandbox.read_file("from-host.txt") == "b\n"
+    assert (sandbox.root / "from-container.txt").stat().st_uid == os.getuid()
+
+
+@needs_docker
+def test_container_from_older_version_is_recreated(make_sandbox):
+    # A container created before the current flags (here: as root, all default
+    # capabilities) must not keep running with them; the workspace survives.
+    sandbox = make_sandbox("upgrade")
+    sandbox.write_file("keep.txt", "kept")
+    subprocess.run(
+        ["docker", "run", "--detach", "--init", "--name", sandbox.name, "--label", "always-on-agent.conversation",
+         "--network", "none", "--volume", f"{sandbox.root}:/workspace", "--workdir", "/workspace",
+         config.SANDBOX_IMAGE, "sleep", "infinity"],
+        capture_output=True, check=True,
+    )
+    assert sandbox.exec("id -u").stdout.strip() == "0"
+
+    assert sandbox.ensure_running().kind == "created"
+    assert sandbox.exec("id -u").stdout.strip() == str(os.getuid())
+    assert sandbox.read_file("keep.txt") == "kept"
+    assert sandbox.ensure_running().kind == "already_running"
 
 
 @needs_docker
