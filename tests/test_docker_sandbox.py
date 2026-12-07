@@ -308,3 +308,75 @@ def test_edit_file_in_docker_workspace(make_sandbox):
     sandbox.write_file("f.txt", "hello world\n")
     assert sandbox.edit_file("f.txt", "world", "there") == "edited f.txt: replaced 1 occurrence"
     assert sandbox.exec("cat f.txt").stdout == "hello there\n"
+
+
+def _used_mib(root) -> float:
+    return sum(p.lstat().st_blocks * 512 for p in root.rglob("*")) / 1024**2
+
+
+@pytest.fixture
+def small_disk(monkeypatch):
+    monkeypatch.setattr(config, "SANDBOX_WORKSPACE_MB", 20, raising=False)
+    return 20
+
+
+@needs_docker
+def test_one_file_cannot_grow_past_the_workspace_limit(make_sandbox, small_disk):
+    sandbox = make_sandbox("disk-one")
+    sandbox.ensure_running()
+
+    result = sandbox.exec("head -c 40M /dev/zero > big")
+
+    assert result.exit_code != 0
+    assert _used_mib(sandbox.root) <= small_disk + 1
+
+
+@needs_docker
+def test_many_files_are_stopped_near_the_limit_and_deleting_still_works(make_sandbox, small_disk):
+    sandbox = make_sandbox("disk-many")
+    sandbox.ensure_running()
+
+    started = time.monotonic()
+    result = sandbox.exec("i=0; while :; do i=$((i+1)); head -c 1M /dev/zero > f$i || exit 1; done", timeout_s=30)
+
+    assert time.monotonic() - started < 15
+    assert result.exit_code != 0
+    assert "disk limit" in result.stderr
+    # Stopped within a fraction of a second of crossing the limit (unchecked, this loop writes GBs).
+    assert small_disk < _used_mib(sandbox.root) < small_disk + 100
+    assert sandbox.status() == "running"
+    # Over the limit, nothing can grow, but deleting works and frees the space again.
+    assert sandbox.exec("echo more > grow.txt").exit_code != 0
+    assert sandbox.exec("rm -f f*").exit_code == 0
+    assert sandbox.exec("echo more > grow.txt && cat grow.txt").stdout == "more\n"
+
+
+@needs_docker
+def test_background_writer_is_stopped_between_commands(make_sandbox, small_disk):
+    sandbox = make_sandbox("disk-bg")
+    sandbox.ensure_running()
+
+    # Returns at once; the writer keeps going after its command has finished.
+    loop = "i=0; while :; do i=$((i+1)); head -c 1M /dev/zero > b$i; done"
+    assert sandbox.exec(f"setsid sh -c '{loop}' >/dev/null 2>&1 &").exit_code == 0
+    time.sleep(3)
+
+    used = _used_mib(sandbox.root)
+    assert small_disk < used < small_disk + 100
+    time.sleep(1)
+    assert _used_mib(sandbox.root) == used  # the writer is gone
+    assert sandbox.status() == "running"
+
+
+@needs_docker
+def test_file_tools_respect_the_workspace_limit(make_sandbox, small_disk):
+    sandbox = make_sandbox("disk-tools")
+    sandbox.ensure_running()
+
+    with pytest.raises(OSError, match="disk limit"):
+        sandbox.write_file("big.txt", "x" * (small_disk + 5) * 1024**2)
+    assert not (sandbox.root / "big.txt").exists()
+    sandbox.write_file("small.txt", "x" * 1024**2)
+    with pytest.raises(OSError, match="disk limit"):
+        sandbox.edit_file("small.txt", "x" * 1024, "y" * (small_disk + 5) * 1024**2)
+    assert sandbox.read_file("small.txt") == "x" * 1024**2

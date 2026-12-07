@@ -1,5 +1,6 @@
 """Sandboxes: where the agent runs commands and reads or writes files."""
 
+import errno
 import hashlib
 import os
 import platform
@@ -7,6 +8,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -300,6 +302,16 @@ _SAFE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}")
 _CONTAINER_ENV = ("PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "HOME=/workspace")
 _HOST_TIMEOUT_GRACE_S = 5
 _DOCKER_CMD_TIMEOUT_S = 120  # create/start/stop; a first `docker run` may pull the image
+# How often the workspace size is checked while a command runs, and between commands.
+_DISK_POLL_S = 0.05
+_DISK_IDLE_POLL_S = 0.25
+# Kills every process in the container except init (PID 1) and `sleep infinity`, the
+# lowest other PID because the container started it first; the container keeps running.
+_KILL_COMMANDS = (
+    'keeper=""; for p in $(ls /proc | grep -E "^[0-9]+$" | sort -n); do '
+    '[ "$p" = 1 ] && continue; [ -z "$keeper" ] && keeper=$p && continue; '
+    '[ "$p" = $$ ] || kill -KILL "$p" 2>/dev/null; done; true'
+)
 
 
 def sanitize_conversation_id(conversation_id: str) -> str:
@@ -340,17 +352,32 @@ class DockerSandbox:
         # Outside the workspace, so commands in the container can't read or change it.
         self._probe_file = Path(workspaces_dir).resolve().parent / "sandbox_env" / f"{slug}.txt"
         self._probe_output: str | None = None
+        self.disk_limit_bytes = config.SANDBOX_WORKSPACE_MB * 2**20
+        self._watcher: threading.Thread | None = None
+        self._watch_stop = threading.Event()
+        self._executing = False
+        self._disk_kills = 0
+        self._disk_over = 0
 
     def exec(self, cmd: str, timeout_s: int = 60) -> ExecResult:
+        used = _disk_usage(self.root)
         argv = [
             "docker", "exec", "-w", CONTAINER_WORKDIR, self.name,
             "env", "-i", *_CONTAINER_ENV,
+            # No single file may grow past the room left in the workspace (ulimit -f counts
+            # 512-byte blocks), and once it is over the limit nothing can grow, while rm
+            # still works. Many files growing at once are caught by _watch_disk.
+            "sh", "-c", 'ulimit -f "$1" && exec timeout -s KILL "$2" sh -c "$3"', "aoa-exec",
+            str(max(0, self.disk_limit_bytes - used) // 512),
             # Killing the host-side `docker exec` client leaves the process running in
             # the container, so the limit is enforced in there. Without --foreground,
             # timeout signals its whole process group, which catches `sleep 30 &` too.
-            "timeout", "-s", "KILL", str(timeout_s),
-            "sh", "-c", cmd,
+            str(timeout_s),
+            cmd,
         ]
+        self._start_disk_watch()
+        kills_before = self._disk_kills
+        self._executing = True
         start = time.perf_counter()
         try:
             proc = subprocess.run(
@@ -369,21 +396,79 @@ class DockerSandbox:
                 stderr=f"timed out after {timeout_s}s (docker exec did not return)",
                 duration_ms=_ms_since(start),
             )
+        finally:
+            self._executing = False
         duration_ms = _ms_since(start)
         stderr = proc.stderr
+        if self._disk_kills != kills_before:
+            note = (f"killed: the workspace went over its {self.disk_limit_bytes // 2**20} MiB disk limit "
+                    f"({self._disk_over // 2**20} MiB used); delete files to free space")
+            return ExecResult(proc.returncode, proc.stdout, (stderr + "\n" + note).lstrip(), duration_ms)
         if proc.returncode == 128 + signal.SIGKILL and duration_ms >= timeout_s * 1000:
             return ExecResult(-1, proc.stdout, (stderr + f"\ntimed out after {timeout_s}s").lstrip(), duration_ms)
         return ExecResult(proc.returncode, proc.stdout, stderr, duration_ms)
+
+    def _start_disk_watch(self) -> None:
+        if self._watcher is not None and self._watcher.is_alive():
+            return
+        self._watch_stop = threading.Event()
+        self._watcher = threading.Thread(
+            target=self._watch_disk, args=(self._watch_stop,), name=f"disk-{self.name}", daemon=True
+        )
+        self._watcher.start()
+
+    def _stop_disk_watch(self) -> None:
+        if self._watcher is not None:
+            self._watch_stop.set()
+            self._watcher.join()
+            self._watcher = None
+
+    def _watch_disk(self, stop: threading.Event) -> None:
+        """While the sandbox is awake, kill its processes when the workspace grows past the limit.
+
+        It runs between commands too, because a background process (`setsid cmd &`) keeps
+        writing after its command returns. Over the limit, only growth triggers a kill, so
+        commands that delete files still run. Each walk is spaced by at least 4x its own
+        duration, so a large workspace costs at most a quarter of a CPU.
+        """
+        previous = _disk_usage(self.root)
+        wait_s = _DISK_POLL_S
+        while not stop.wait(wait_s):
+            started = time.perf_counter()
+            used = _disk_usage(self.root)
+            if used > self.disk_limit_bytes and used > previous:
+                self._disk_over = used
+                self._disk_kills += 1
+                _docker("exec", self.name, "sh", "-c", _KILL_COMMANDS, check=False)
+                used = _disk_usage(self.root)
+            previous = used
+            poll = _DISK_POLL_S if self._executing else _DISK_IDLE_POLL_S
+            wait_s = max(poll, 4 * (time.perf_counter() - started))
+
+    def _check_room(self, path: str, growth: int) -> None:
+        used = _disk_usage(self.root)
+        try:
+            existing = os.lstat(self.root / path).st_blocks * 512 if path else 0
+        except OSError:
+            existing = 0
+        if used - existing + growth > self.disk_limit_bytes:
+            raise OSError(
+                errno.ENOSPC,
+                f"the workspace disk limit is {self.disk_limit_bytes // 2**20} MiB "
+                f"({used // 2**20} MiB used); delete files to free space",
+            )
 
     def read_file(self, path: str) -> str:
         return _confined(self.root, path).read_text(encoding="utf-8")
 
     def write_file(self, path: str, content: str) -> None:
+        self._check_room(path, len(content.encode()))
         target = _confined(self.root, path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
 
     def edit_file(self, path: str, old: str, new: str) -> str:
+        self._check_room("", max(0, len(new.encode()) - len(old.encode())))
         return _edit_confined(self.root, path, old, new)
 
     def environment(self) -> str:
@@ -420,12 +505,15 @@ class DockerSandbox:
         else:  # created, exited, dead
             _docker("start", self.name)
             kind = "started"
+        self._start_disk_watch()
         return WakeResult(_ms_since(start), kind)
 
     def hibernate(self, mode: str | None = None) -> None:
         mode = mode or config.SANDBOX_HIBERNATE
         if mode not in HIBERNATE_MODES:
             raise ValueError(f"unknown hibernate mode {mode!r}; expected one of {HIBERNATE_MODES}")
+        # The turn is over. With "none", processes left running are no longer watched.
+        self._stop_disk_watch()
         if mode == "none":
             return
         state = self.status()
@@ -437,6 +525,7 @@ class DockerSandbox:
 
     def remove(self) -> None:
         """Delete the container (the workspace directory on the host is kept)."""
+        self._stop_disk_watch()
         _docker("rm", "--force", self.name, check=False)
         self._probe_file.unlink(missing_ok=True)
         self._probe_output = None
@@ -489,6 +578,22 @@ def _docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     if check and proc.returncode != 0:
         raise DockerError(f"docker {args[0]} failed (exit {proc.returncode}): {proc.stderr.strip()}")
     return proc
+
+
+def _disk_usage(root: Path) -> int:
+    """Bytes allocated under root, counting each inode once and following no symlinks."""
+    seen: set[tuple[int, int]] = set()
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue  # deleted while walking
+            if (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                total += st.st_blocks * 512
+    return total
 
 
 def _as_text(data: str | bytes | None) -> str:

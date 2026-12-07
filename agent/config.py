@@ -82,6 +82,8 @@ RATE_LIMIT_PER_HOUR: int = _get_int("RATE_LIMIT_PER_HOUR", 60)
 MAX_MESSAGE_CHARS: int = _get_int("MAX_MESSAGE_CHARS", 8000)
 MAX_CONVERSATIONS_PER_USER: int = max(1, _get_int("MAX_CONVERSATIONS_PER_USER", 50))
 SANDBOX_IDLE_HOURS: int = max(1, _get_int("SANDBOX_IDLE_HOURS", 24))
+# Disk space each Docker sandbox workspace may use (the Firecracker data disk is 4 GiB).
+SANDBOX_WORKSPACE_MB: int = max(1, _get_int("SANDBOX_WORKSPACE_MB", 4096))
 
 # Set by `agent dev` for its child processes; relaxes the schedule minimum interval.
 DEV_MODE: bool = (_get_str("AGENT_DEV_MODE") or "") == "1"
