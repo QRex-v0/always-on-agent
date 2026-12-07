@@ -73,3 +73,4 @@ Record each real bug found in review here, so the checklist grows from evidence.
 |---|---|---|---|---|
 | 2026-12-03 | 1 | Resource lifecycle | `subprocess.run(shell=True, timeout=...)` kills only `/bin/sh`; grandchildren survive as orphans. Fix: `start_new_session=True` + `os.killpg`. | Experiment (`sleep 100 \| cat`, `ps` showed survivor) |
 | 2026-12-03 | 1 | Security boundaries | Env scrubbing doesn't stop `cat ../.env` from the workspace; env filter was a blocklist. Fix: allowlist env; real isolation in stage 3 (Docker). | Code reading |
+| 2026-12-03 | 3 | Resource lifecycle | Docker sandbox workspace (bind mount on the host disk) had no size limit; `--storage-opt size` does not cover bind mounts and OrbStack ignores it. Fix: `ulimit -f` per command, a watcher that kills the container's processes over `SANDBOX_WORKSPACE_MB`, ENOSPC in the file tools. | Security audit (SBX-4) |
