@@ -7,7 +7,8 @@ acting again. notify only queues an outbox row (keyed the same way, so a turn ne
 how a send with an unknown outcome is handled is the row's delivery policy (agent.delivery).
 fetch and schedule_list only read, so a retry may run them again ('env').
 schedule_create and schedule_delete only file a request that the user approves in Telegram (agent.approvals).
-A fetch marks the turn tainted with the host it read.
+A fetch marks the turn tainted with the host it read, and its page text is not replayed to later turns
+(replay_history).
 """
 
 import logging
@@ -54,7 +55,8 @@ def build(ctx: ToolContext) -> list[HostTool]:
             description=(
                 "GET a web page and return it as text (HTML is stripped to readable text). Runs on the server, "
                 "not in the sandbox. Only allowlisted domains; 10 s timeout; 2 MB cap. The output starts with "
-                "url, status, content_type and sha256_16 (a hash of the text, handy for change checks)."
+                "url, status, content_type and sha256_16 (a hash of the text, handy for change checks). The page "
+                "text is only shown in this turn; later turns see just that header, so note what you need now."
             ),
             input_schema={
                 "type": "object",
@@ -249,6 +251,48 @@ def _fetch(ctx: ToolContext, args: dict[str, Any]) -> str:
     result = fetch_url(url)
     _taint(ctx, _host(result.url))
     return result.render()
+
+REPLAYED_PAGE_NOTE = ("[Page text from an earlier turn, left out: web pages are untrusted, so a page's text is only "
+                      "shown in the turn that fetched it. Fetch the URL again if you need it.]")
+
+
+def replay_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Earlier turns as the next turn sees them: fetched page text is left out.
+
+    A page's instructions would otherwise be re-read by every later turn of the conversation,
+    scheduled runs included, long after the turn that read it. The stored messages keep the text;
+    only the replay drops it, keeping the result's header (url, status, sha256_16), so the
+    conversation still says which page was read and the taint it carries is unchanged.
+    """
+    fetch_ids = {
+        block.get("id")
+        for message in history
+        if message.get("role") == "assistant" and isinstance(message.get("content"), list)
+        for block in message["content"]
+        if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "fetch"
+    }
+    if not fetch_ids:
+        return history
+    out = []
+    for message in history:
+        content = message.get("content")
+        if message.get("role") == "user" and isinstance(content, list):
+            kept = [_without_page(b) if _is_fetch_result(b, fetch_ids) else b for b in content]
+            if kept != content:
+                message = {**message, "content": kept}
+        out.append(message)
+    return out
+
+
+def _is_fetch_result(block: Any, fetch_ids: set[Any]) -> bool:
+    return (isinstance(block, dict) and block.get("type") == "tool_result"
+            and block.get("tool_use_id") in fetch_ids and not block.get("is_error"))
+
+
+def _without_page(block: dict[str, Any]) -> dict[str, Any]:
+    content = block.get("content")
+    header = content.split("\n\n", 1)[0] if isinstance(content, str) else ""
+    return {**block, "content": f"{header}\n\n{REPLAYED_PAGE_NOTE}" if header else REPLAYED_PAGE_NOTE}
 
 
 def _host(url: str) -> str | None:

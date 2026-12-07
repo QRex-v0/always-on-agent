@@ -193,7 +193,7 @@ def process_one(
             llm,
             max_steps=max_steps,
             runs_dir=runs_dir or loop.DEFAULT_RUNS_DIR,
-            history=history,
+            history=tools.replay_history(history),
             observer=ActionLogObserver(conn, event, lease_s, ctx, host_tools),
             host_tools=host_tools,
             environment_note=schedules.environment_note(conn, event),
