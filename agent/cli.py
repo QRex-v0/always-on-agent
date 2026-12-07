@@ -111,7 +111,8 @@ def _add_agent_options(p: argparse.ArgumentParser, default_sandbox: str) -> None
         ),
     )
     p.add_argument(
-        "--no-approval", action="store_true", help="Local sandbox only: run shell commands without asking first."
+        "--no-approval", action="store_true",
+        help="Local sandbox only: run shell commands without asking first. agent run only; the worker refuses it."
     )
     p.add_argument("--max-steps", type=int, default=20, help="Maximum model calls per turn (default: 20).")
     p.add_argument(
@@ -179,6 +180,9 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     if not config.ANTHROPIC_API_KEY:
         print("ANTHROPIC_API_KEY is not set. Add it to .env.", file=sys.stderr)
         return 1
+    if refusal := _local_worker_refusal(args):
+        print(refusal, file=sys.stderr)
+        return 2
     setup_logging(args.log_file)
     if args.loop and args.concurrency > 1:
         return _supervise_workers(args)
@@ -373,6 +377,27 @@ def _cmd_dev(args: argparse.Namespace) -> int:
             except subprocess.TimeoutExpired:
                 p.kill()
                 p.wait()
+
+
+def _local_worker_refusal(args: argparse.Namespace) -> str | None:
+    """Why this worker must not run on the local sandbox, or None.
+
+    A worker answers Telegram and web messages and its turns read web pages, so a page can ask for any
+    shell command. The local sandbox does not confine that shell: it runs as this user, next to .env.
+    Approval at the terminal is then the only safeguard, so the worker needs one it can actually ask.
+    """
+    if args.sandbox != "local":
+        return None
+    if args.no_approval:
+        return ("--sandbox local --no-approval is refused for the worker: its turns read web pages and the local "
+                "shell is not confined, so a page could run any command as you and read .env. "
+                "Use --sandbox docker or firecracker, or agent run for a one-off local task.")
+    if args.loop and args.concurrency > 1:
+        return "--sandbox local asks for approval at this terminal, so it cannot be shared by several workers."
+    if not sys.stdin.isatty():
+        return ("--sandbox local asks for approval at the terminal, and stdin is not one, so every command would "
+                "be denied. Use --sandbox docker or firecracker for a background worker.")
+    return None
 
 
 def setup_logging(log_file: Path | None) -> None:

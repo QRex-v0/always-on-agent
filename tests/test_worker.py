@@ -565,8 +565,9 @@ def test_cli_enqueue_worker_once_and_show(conn, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("agent.loop.DEFAULT_RUNS_DIR", tmp_path)
 
     assert cli.main(["enqueue", "--conversation", "cli-conversation", "ping"]) == 0
-    assert cli.main(["worker", "--once", "--sandbox", "local", "--no-approval"]) == 0
-    assert cli.main(["worker", "--once", "--sandbox", "local", "--no-approval"]) == 0
+    monkeypatch.setattr("sys.stdin", _Terminal())  # the local sandbox asks for approval at a terminal
+    assert cli.main(["worker", "--once", "--sandbox", "local"]) == 0
+    assert cli.main(["worker", "--once", "--sandbox", "local"]) == 0
     assert cli.main(["show", "--conversation", "cli-conversation"]) == 0
 
     out = capsys.readouterr().out
@@ -638,3 +639,36 @@ def test_permanent_error_fails_on_first_attempt(conn, sandbox, tmp_path, exc):
     assert row["error"] == f"{type(exc).__name__}: {exc}"
     assert db.conversation_messages(conn, "t1") == []
     assert process_one(conn, sandbox, FakeLLM([text_response("unused")]), runs_dir=tmp_path) is None
+
+
+class _Terminal:
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def cli_worker(conn, tmp_path, monkeypatch):
+    from agent import cli
+
+    monkeypatch.setattr(config, "DATABASE_URL", config.TEST_DATABASE_URL)
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "not-used")
+    monkeypatch.setattr(cli, "AnthropicLLM", lambda: FakeLLM([text_response("pong")]))
+    monkeypatch.setattr("agent.loop.DEFAULT_RUNS_DIR", tmp_path)
+    assert cli.main(["enqueue", "--conversation", "cli-conversation", "ping"]) == 0
+    return cli
+
+
+def test_worker_refuses_an_unapproved_local_shell(cli_worker, conn, monkeypatch, capsys):
+    """Its turns read web pages; an unconfined, unapproved shell would let a page run anything as the owner."""
+    monkeypatch.setattr("sys.stdin", _Terminal())
+    assert cli_worker.main(["worker", "--once", "--sandbox", "local", "--no-approval"]) == 2
+    assert "refused" in capsys.readouterr().err
+    assert event_row(conn, 1)["status"] == "pending"
+
+
+def test_worker_refuses_local_approval_without_a_terminal(cli_worker, conn, capsys):
+    """Under launchd or a pipe every approval prompt would be denied, which pushes towards --no-approval."""
+    assert not __import__("sys").stdin.isatty()  # pytest's captured stdin, like a daemon's
+    assert cli_worker.main(["worker", "--once", "--sandbox", "local"]) == 2
+    assert "stdin is not one" in capsys.readouterr().err
+    assert event_row(conn, 1)["status"] == "pending"
