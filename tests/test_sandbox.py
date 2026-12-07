@@ -1,5 +1,8 @@
+import os
 import platform
 import subprocess
+import sys
+import threading
 import time
 
 import pytest
@@ -48,6 +51,81 @@ def test_symlink_escape_rejected(sandbox, tmp_path):
     (sandbox.root / "link").symlink_to(tmp_path)
     with pytest.raises(PathOutsideSandboxError):
         sandbox.read_file("link/secret.txt")
+
+
+def test_symlinks_inside_root_are_followed(sandbox):
+    sandbox.write_file("real/a.txt", "hi")
+    (sandbox.root / "dirlink").symlink_to("real")
+    (sandbox.root / "real" / "filelink").symlink_to("../real/a.txt")
+    (sandbox.root / "abslink").symlink_to(sandbox.root / "real" / "a.txt")
+    assert sandbox.read_file("dirlink/a.txt") == "hi"
+    assert sandbox.read_file("real/filelink") == "hi"
+    assert sandbox.read_file("abslink") == "hi"
+    sandbox.write_file("dirlink/filelink", "changed")
+    assert (sandbox.root / "real" / "a.txt").read_text() == "changed"
+    assert (sandbox.root / "real" / "filelink").is_symlink()
+
+
+# Code in a container can rename a directory and put a symlink in its place at any
+# moment. This hook does that deterministically, at the moment the file tool opens the
+# final file, i.e. after any path check has already passed.
+_swap: dict | None = None
+
+
+def _swap_on_open(event, args):
+    global _swap
+    if event != "open" or _swap is None or not isinstance(args[0], str):
+        return
+    if os.path.basename(args[0]) == _swap["trigger"]:
+        swap, _swap = _swap, None
+        os.rename(swap["dir"], swap["dir"] + ".real")
+        os.symlink(swap["target"], swap["dir"])
+
+
+sys.addaudithook(_swap_on_open)
+
+
+@pytest.mark.parametrize("op", ["read", "write"])
+def test_file_tools_ignore_a_symlink_swapped_in_after_the_check(sandbox, tmp_path, op):
+    global _swap
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("top secret")
+    sandbox.write_file("x/secret.txt", "decoy")
+    name = "secret.txt" if op == "read" else "new.txt"
+    _swap = {"trigger": name, "dir": str(sandbox.root / "x"), "target": str(outside)}
+    try:
+        if op == "read":
+            assert sandbox.read_file("x/secret.txt") == "decoy"
+        else:
+            sandbox.write_file("x/new.txt", "from the sandbox")
+            assert not (outside / "new.txt").exists()
+            assert (sandbox.root / "x.real" / "new.txt").read_text() == "from the sandbox"
+    finally:
+        _swap = None
+    assert (sandbox.root / "x").is_symlink()  # the swap happened during the call
+
+
+def test_read_file_rejects_a_fifo_without_blocking(sandbox):
+    fifo = sandbox.root / "fifo"
+    os.mkfifo(fifo)
+    outcome: list[BaseException | str] = []
+
+    def read():
+        try:
+            outcome.append(sandbox.read_file("fifo"))
+        except Exception as exc:  # noqa: BLE001
+            outcome.append(exc)
+
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    thread.join(3)
+    if thread.is_alive():  # unblock the reader before failing
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+    assert not thread.is_alive(), "read_file blocked on a FIFO"
+    assert isinstance(outcome[0], OSError)
+    with pytest.raises(OSError):
+        sandbox.write_file("fifo", "x")
 
 
 def test_exec_runs_in_root(sandbox):

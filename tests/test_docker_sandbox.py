@@ -232,6 +232,47 @@ def test_file_tools_stay_confined(make_sandbox, tmp_path):
 
 
 @needs_docker
+def test_file_tools_survive_a_symlink_swap_race(make_sandbox, tmp_path):
+    # A background process in the container keeps swapping a directory for a symlink to
+    # a host directory. The host-side file tools must never read or write through it.
+    sandbox = make_sandbox("race")
+    sandbox.ensure_running()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("top secret")
+    racer = (
+        "import os\n"
+        "os.chdir('/workspace')\n"
+        "os.makedirs('x', exist_ok=True)\n"
+        "open('x/secret.txt', 'w').write('decoy')\n"
+        "while True:\n"
+        "    try:\n"
+        f"        os.rename('x', 'xdir'); os.symlink({str(outside)!r}, 'x')\n"
+        "        os.unlink('x'); os.rename('xdir', 'x')\n"
+        "    except OSError:\n"
+        "        pass\n"
+    )
+    sandbox.write_file("racer.py", racer)
+    assert sandbox.exec("setsid python3 /workspace/racer.py >/dev/null 2>&1 &", timeout_s=5).exit_code == 0
+    time.sleep(0.5)
+    reads = writes = 0
+    for op in ("read", "write"):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            try:
+                if op == "read":
+                    assert sandbox.read_file("x/secret.txt") != "top secret"
+                    reads += 1
+                else:
+                    sandbox.write_file("x/pwned.txt", "from the sandbox")
+                    writes += 1
+            except (OSError, PathOutsideSandboxError):
+                pass
+            assert not (outside / "pwned.txt").exists()
+    assert reads and writes  # the race really ran both ways
+
+
+@needs_docker
 def test_worker_wakes_and_hibernates_conversation_container(tmp_path):
     with db.connect(config.TEST_DATABASE_URL) as conn:
         db.apply_schema(conn)
