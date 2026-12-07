@@ -35,6 +35,17 @@ from pathlib import Path
 OPT = Path("/opt/aoa-fc")
 STATE = Path("/var/lib/aoa-fc")
 FIRECRACKER = OPT / "bin" / "firecracker"
+JAILER = OPT / "bin" / "jailer"
+# A plain copy of the current Firecracker, under a fixed name: the jailer names each VM's
+# chroot and cgroup after the exec file, and those paths must not change on an upgrade.
+JAIL_EXEC = OPT / "jail" / "firecracker"
+# Each VM's Firecracker runs under the jailer with its own UID/GID from this range (below the
+# Lima user's subordinate IDs, which start at 524288), its own chroot and cgroup, and in a
+# network namespace that has only a loopback device, left down.
+JAIL_UID_BASE = 200000
+JAIL_UID_COUNT = 100000
+NETNS = Path("/run/netns/aoa-fc-vms")
+CGROUP_ROOT = Path("/sys/fs/cgroup") / JAIL_EXEC.name
 KERNEL = OPT / "vmlinux"
 ROOTFS = OPT / "rootfs.ext4"  # symlink to the current rootfs-<hash>.ext4
 TOKEN_FILE = Path("/etc/aoa-fc/token")
@@ -51,6 +62,9 @@ BOOT_ARGS = "console=ttyS0 reboot=k panic=1 pci=off quiet root=/dev/vda ro rootw
 # (Firecracker maps the snapshot file; pages load lazily on first touch).
 MEM_BACKEND = os.environ.get("AOA_FC_MEM_BACKEND", "uffd")
 _SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}")
+# Guest memory plus room for Firecracker itself; pids for its threads.
+JAIL_CGROUP = [f"memory.max={(MEM_MIB + 256) * 1024**2}", "pids.max=64"]
+_uid_lock = threading.Lock()
 
 log = logging.getLogger("fcd")
 
@@ -173,10 +187,33 @@ class UffdLoader:
         self.stats["collapse_ms"] = _ms(t)
 
 
-def _drop_ambient_caps() -> None:
-    # The daemon has CAP_SYS_NICE (for process_madvise); Firecracker doesn't need it.
-    PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL = 47, 4
-    ctypes.CDLL(None).prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)
+def _allocate_uid() -> int:
+    """A UID (and GID) no other VM or template uses. Caller holds _uid_lock."""
+    used = set()
+    for path in [*STATE.glob("vms/*/uid"), *STATE.glob("templates/*/uid")]:
+        try:
+            used.add(int(path.read_text()))
+        except (OSError, ValueError):
+            continue
+    for uid in range(JAIL_UID_BASE, JAIL_UID_BASE + JAIL_UID_COUNT):
+        if uid not in used:
+            return uid
+    raise FcdError("RuntimeError", "no free VM uid")
+
+
+def _link(src: Path, dst: Path) -> None:
+    """Put src at dst inside a chroot: a hard link (same filesystem), else a sparse copy."""
+    if dst.exists() and (not src.exists() or os.path.samefile(src, dst)):
+        return
+    tmp = dst.with_name(dst.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        os.link(src, tmp)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        subprocess.run(["cp", "--sparse=always", str(src), str(tmp)], check=True)
+    os.replace(tmp, dst)
 
 
 def _data_extents(fd: int, start: int, end: int):
@@ -243,16 +280,76 @@ class VM:
             raise FcdError("ValueError", f"bad conversation slug: {slug!r}")
         self.slug = slug
         self.dir = directory or STATE / "vms" / slug
-        self.api_sock = self.dir / "api.sock"
-        self.vsock = self.dir / "vsock.sock"
-        self.data = self.dir / "data.ext4"
-        self.snap_state = self.dir / "snapshot.vmstate"
-        self.snap_mem = self.dir / "snapshot.mem"
+        # Files only the daemon uses stay in self.dir; Firecracker's files are in its chroot.
+        self.uid_file = self.dir / "uid"
         self.pid_file = self.dir / "fc.pid"
         self.rootfs_file = self.dir / "rootfs"  # which rootfs image this VM was created with
         self.log_file = self.dir / "firecracker.log"
         self._proc: subprocess.Popen | None = None
         self.mem_backend: str | None = None  # per-request override of MEM_BACKEND (benchmarks)
+
+    # ---- jail ----------------------------------------------------------------
+
+    @property
+    def uid(self) -> int | None:
+        try:
+            return int(self.uid_file.read_text())
+        except (FileNotFoundError, ValueError):
+            return None
+
+    @property
+    def jail_id(self) -> str:
+        return f"vm{self.uid}"
+
+    @property
+    def root(self) -> Path:
+        """The chroot the jailer builds: <base>/<exec name>/<id>/root. Paths in the VM config are relative to it."""
+        if self.uid is None:
+            return self.dir / "jail" / "unallocated"
+        return self.dir / "jail" / JAIL_EXEC.name / self.jail_id / "root"
+
+    api_sock = property(lambda self: self.root / "api.sock")
+    vsock = property(lambda self: self.root / "vsock.sock")
+    data = property(lambda self: self.root / "data.ext4")
+    snap_state = property(lambda self: self.root / "snapshot.vmstate")
+    snap_mem = property(lambda self: self.root / "snapshot.mem")
+
+    def _prepare_jail(self) -> None:
+        """Give the VM its own UID and a chroot only the daemon (root) and that UID can enter."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        os.chown(self.dir, 0, 0)
+        os.chmod(self.dir, 0o700)
+        if self.uid is None:
+            with _uid_lock:
+                self.uid_file.write_text(str(_allocate_uid()))
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._migrate()
+        os.chown(self.root, self.uid, self.uid)
+        os.chmod(self.root, 0o700)
+
+    def _migrate(self) -> None:
+        """Move a disk from the pre-jailer layout (files directly in self.dir) into the chroot.
+
+        Its snapshot recorded paths outside any chroot, so it is kept aside and the VM
+        cold-boots from its disk, as after a crash.
+        """
+        old = self.dir / "data.ext4"
+        if not old.exists():
+            return
+        if not self.data.exists():
+            os.replace(old, self.data)
+            log.info("%s: moved its disk into the jail", self.slug)
+        for name in ("snapshot.vmstate", "snapshot.mem"):
+            if (self.dir / name).exists():
+                os.replace(self.dir / name, self.dir / f"{name}.pre-jailer")
+        for name in ("api.sock", "vsock.sock", "vm_config.json"):
+            (self.dir / name).unlink(missing_ok=True)
+
+    def _own(self, *paths: Path) -> None:
+        for path in paths:
+            if path.exists():
+                os.chown(path, self.uid, self.uid)
+                os.chmod(path, 0o600)
 
     # ---- state -------------------------------------------------------------
 
@@ -262,14 +359,17 @@ class VM:
             cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
         except (FileNotFoundError, ValueError, ProcessLookupError):
             return None
-        # Guard against PID reuse: the process must be Firecracker on our API socket.
-        if b"firecracker" not in cmdline or str(self.api_sock).encode() not in cmdline:
+        # Guard against PID reuse: the process must be this VM's jailed Firecracker (or the
+        # jailer just before it execs Firecracker; both carry the jail id).
+        if self.uid is None or b"firecracker" not in cmdline or f"\0--id\0{self.jail_id}\0".encode() not in cmdline:
             return None
         if Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].startswith("Z"):
             return None
         return pid
 
     def state(self) -> str | None:
+        if (self.dir / "data.ext4").exists():
+            self._prepare_jail()
         if self.pid() is not None:
             info = self._api("GET", "/")
             return {"Running": "running", "Paused": "paused"}.get(info.get("state"), "starting")
@@ -327,7 +427,7 @@ class VM:
             self._api(
                 "PUT",
                 "/snapshot/create",
-                {"snapshot_type": "Full", "snapshot_path": str(tmp_state), "mem_file_path": str(tmp_mem)},
+                {"snapshot_type": "Full", "snapshot_path": tmp_state.name, "mem_file_path": tmp_mem.name},
                 timeout=120,
             )
         except FcdError:
@@ -382,9 +482,10 @@ class VM:
         template = Template.current()
         if template.ready() and not cold:
             t = time.perf_counter()
-            self.dir.mkdir(parents=True, exist_ok=True)
+            self._prepare_jail()
             tmp = self.data.with_name(self.data.name + ".tmp")
             subprocess.run(["cp", "--sparse=always", str(template.vm.data), str(tmp)], check=True)
+            self._own(tmp)
             os.replace(tmp, self.data)
             self.rootfs_file.write_text(template.rootfs)
             phases["disk_ms"] = _ms(t)
@@ -402,23 +503,26 @@ class VM:
         self._boot(phases)
 
     def _create_disk(self) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self._prepare_jail()
         tmp = self.data.with_suffix(".tmp")
         with open(tmp, "wb") as f:
             f.truncate(DATA_DISK_BYTES)
         subprocess.run(["mkfs.ext4", "-q", "-F", "-L", "aoa-data", str(tmp)], check=True, capture_output=True)
+        self._own(tmp)
         os.replace(tmp, self.data)
         self.rootfs_file.write_text(str(ROOTFS.resolve()))
 
+    def _rootfs(self) -> str:
+        return self.rootfs_file.read_text().strip() if self.rootfs_file.exists() else str(ROOTFS.resolve())
+
     def _config(self) -> dict:
-        rootfs = self.rootfs_file.read_text().strip() if self.rootfs_file.exists() else str(ROOTFS.resolve())
         return {
-            "boot-source": {"kernel_image_path": str(KERNEL), "boot_args": BOOT_ARGS},
-            # The VM's own files are relative to its directory (Firecracker's cwd). Snapshots
-            # record these paths, so a template snapshot restored in another VM's directory
-            # opens that VM's disk and vsock socket.
+            "boot-source": {"kernel_image_path": "vmlinux", "boot_args": BOOT_ARGS},
+            # Every path is relative to the VM's chroot (Firecracker's cwd), where the kernel
+            # and rootfs are hard-linked. Snapshots record these paths, so a template snapshot
+            # restored in another VM's chroot opens that VM's disk and vsock socket.
             "drives": [
-                {"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": True, "is_read_only": True},
+                {"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": True, "is_read_only": True},
                 {"drive_id": "data", "path_on_host": self.data.name, "is_root_device": False, "is_read_only": False},
             ],
             "machine-config": {"vcpu_count": VCPUS, "mem_size_mib": MEM_MIB},
@@ -427,26 +531,52 @@ class VM:
         }
 
     def _spawn(self, config: dict | None) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
-        for path in (self.api_sock, self.vsock):
-            path.unlink(missing_ok=True)
-        argv = [str(FIRECRACKER), "--api-sock", str(self.api_sock), "--id", re.sub(r"[^a-zA-Z0-9-]", "-", self.slug)[:60]]
+        self._prepare_jail()
+        root = self.root
+        # What the jailer makes on every start (device nodes, its copy of Firecracker) and
+        # what a killed Firecracker leaves behind.
+        for name in ("dev", "run", "sys"):
+            shutil.rmtree(root / name, ignore_errors=True)
+        for name in (JAIL_EXEC.name, f"{JAIL_EXEC.name}.pid", "api.sock", "vsock.sock", "uffd.sock"):
+            (root / name).unlink(missing_ok=True)
+        self._remove_cgroup()
+        _link(KERNEL.resolve(), root / "vmlinux")
+        _link(Path(self._rootfs()), root / "rootfs.ext4")
+        self._own(self.data, self.snap_state, self.snap_mem)
+        argv = [
+            str(JAILER),
+            "--id", self.jail_id,
+            "--exec-file", str(JAIL_EXEC),
+            "--uid", str(self.uid),
+            "--gid", str(self.uid),
+            "--chroot-base-dir", str(self.dir / "jail"),
+            "--netns", str(NETNS),
+            "--cgroup-version", "2",
+        ]
+        for setting in JAIL_CGROUP:
+            argv += ["--cgroup", setting]
+        argv += ["--", "--api-sock", "api.sock"]
         if config is not None:
-            config_path = self.dir / "vm_config.json"
-            config_path.write_text(json.dumps(config, indent=2))
-            argv += ["--config-file", str(config_path)]
+            (root / "vm_config.json").write_text(json.dumps(config, indent=2))
+            argv += ["--config-file", "vm_config.json"]
         with open(self.log_file, "wb") as logf:
             self._proc = subprocess.Popen(
                 argv,
-                cwd=self.dir,
                 stdin=subprocess.DEVNULL,
                 stdout=logf,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,  # survives a daemon restart (the unit uses KillMode=process)
                 env={"PATH": "/usr/bin:/bin"},
-                preexec_fn=_drop_ambient_caps,
             )
         self.pid_file.write_text(str(self._proc.pid))
+
+    def _remove_cgroup(self) -> None:
+        try:
+            (CGROUP_ROOT / self.jail_id).rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("%s: could not remove cgroup %s: %s", self.slug, self.jail_id, exc)
 
     def _boot(self, phases: dict) -> None:
         t = time.perf_counter()
@@ -475,18 +605,38 @@ class VM:
         phases["spawn_ms"] = _ms(t)
         t = time.perf_counter()
         backend = self.mem_backend or MEM_BACKEND
+        root = self.root
+        # Firecracker only sees its chroot: a template's files are put there first.
+        borrowed: list[Path] = []
+        state_name = state_file.name
+        if state_file.parent != root:
+            state_name = "template.vmstate"
+            shutil.copyfile(state_file, root / state_name)
+            self._own(root / state_name)
+            borrowed.append(root / state_name)
         loader = None
         if backend == "uffd":
-            loader = UffdLoader(self.dir / "uffd.sock", mem_file)
-            mem = {"backend_type": "Uffd", "backend_path": str(loader.sock_path)}
+            # The daemon reads the memory file itself; only the socket is in the chroot.
+            loader = UffdLoader(root / "uffd.sock", mem_file)
+            os.chown(loader.sock_path, self.uid, self.uid)
+            mem = {"backend_type": "Uffd", "backend_path": loader.sock_path.name}
         else:
-            mem = {"backend_type": "File", "backend_path": str(mem_file)}
-        self._api(
-            "PUT",
-            "/snapshot/load",
-            {"snapshot_path": str(state_file), "mem_backend": mem, "resume_vm": True},
-            timeout=60,
-        )
+            mem_name = mem_file.name
+            if mem_file.parent != root:
+                mem_name = "template.mem"
+                _link(mem_file, root / mem_name)
+                borrowed.append(root / mem_name)
+            mem = {"backend_type": "File", "backend_path": mem_name}
+        try:
+            self._api(
+                "PUT",
+                "/snapshot/load",
+                {"snapshot_path": state_name, "mem_backend": mem, "resume_vm": True},
+                timeout=60,
+            )
+        finally:
+            for path in borrowed:  # Firecracker has read the state and mapped the memory
+                path.unlink(missing_ok=True)
         if loader is not None:
             loader.join(60)
             phases.update(loader.stats)
@@ -522,6 +672,8 @@ class VM:
         self._proc = None
         for path in (self.pid_file, self.api_sock, self.vsock):
             path.unlink(missing_ok=True)
+        if self.uid is not None:
+            self._remove_cgroup()
 
     def _wait_api(self, timeout_s: float) -> None:
         deadline = time.monotonic() + timeout_s
@@ -604,7 +756,9 @@ class Template:
         identity = {
             "firecracker": FIRECRACKER.resolve().name,
             "kernel": KERNEL.resolve().name,
-            "config": probe._config(),  # VM-relative paths, so this is the same for every VM
+            "config": probe._config(),  # chroot-relative paths, so this is the same for every VM
+            "rootfs": Path(self.rootfs).name,
+            "jail": [JAILER.resolve().name, JAIL_CGROUP],
             "disk": DATA_DISK_BYTES,
             "port": GUEST_PORT,
         }
@@ -633,6 +787,11 @@ class Template:
         building._create_disk()
         building._boot({})
         building.hibernate("snapshot")
+        # Clones read these from their own UIDs: the File backend maps the memory file in
+        # their chroot, and the state file is copied there.
+        for path in (building.snap_state, building.snap_mem):
+            os.chown(path, 0, 0)
+            os.chmod(path, 0o644)
         (building.dir / "ready").write_text(json.dumps({"built_ms": _ms(start)}))
         shutil.rmtree(self.dir, ignore_errors=True)
         os.replace(building.dir, self.dir)
@@ -726,6 +885,8 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=LISTEN[1])
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if os.geteuid() != 0 or not NETNS.exists():
+        raise SystemExit(f"fcd runs as root (the jailer needs it) with {NETNS} present; see firecracker/setup-vm.sh")
     _Handler.daemon = Daemon(TOKEN_FILE.read_text().strip())
     with _Server((LISTEN[0], args.port), _Handler) as server:
         log.info("listening on %s:%s", LISTEN[0], args.port)
