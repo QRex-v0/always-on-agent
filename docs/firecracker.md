@@ -165,7 +165,7 @@ GNU `sed -i` worked on the first try, because the Environment block from the pro
 - **No jailer.** Firecracker runs with its default seccomp filters as an unprivileged user in group `kvm`, but without the jailer's chroot, namespaces, and cgroups. The Lima VM is the outer boundary.
 - **Disk grows without bound.** Each conversation keeps a data disk and, while asleep, a snapshot (about 70–330 MiB in these runs). Only `remove` deletes them.
 - **No network option.** DockerSandbox's `SANDBOX_NETWORK` has no Firecracker equivalent yet (it would need a tap device and NAT in the Lima VM).
-- **Commands run as root in the guest.** That matches Docker, but a command could kill the guest agent's server (PID 1 restarts it) or remount filesystems inside its own VM.
+- **Commands run as root in the guest.** DockerSandbox runs them as an unprivileged user with no capabilities. Inside the VM a command could kill the guest agent's server (PID 1 restarts it) or remount filesystems inside its own VM.
 - **Restore copies all memory in use** (eager uffd). A VM holding several GiB would take longer to wake. On-demand loading of cold regions would fix that.
 - **Writes by background processes** (`cmd &`) made after their command returns are flushed only at the next command or snapshot, so a VM crash in between loses them. A host crash under Docker has the same effect.
 - **The daemon's test-only `crash` op** (kill Firecracker without a snapshot) is part of the production protocol, protected only by the token. Anyone with the token can already `remove` a VM.

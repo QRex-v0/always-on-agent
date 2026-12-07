@@ -300,6 +300,10 @@ _SAFE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}")
 _CONTAINER_ENV = ("PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "HOME=/workspace")
 _HOST_TIMEOUT_GRACE_S = 5
 _DOCKER_CMD_TIMEOUT_S = 120  # create/start/stop; a first `docker run` may pull the image
+# Bump when _create()'s flags change: containers labelled with an older version are
+# recreated on the next wake (the workspace on the host is kept).
+_CONTAINER_VERSION = "2"
+_VERSION_LABEL = "always-on-agent.version"
 
 
 def sanitize_conversation_id(conversation_id: str) -> str:
@@ -399,16 +403,26 @@ class DockerSandbox:
 
     def status(self) -> str | None:
         """Docker's container state ('running', 'paused', 'exited', ...), or None if it doesn't exist."""
-        proc = _docker("container", "inspect", "--format", "{{.State.Status}}", self.name, check=False)
+        return self._inspect()[0]
+
+    def _inspect(self) -> tuple[str | None, str]:
+        """(state, version label) of the container; (None, "") if it doesn't exist."""
+        fmt = f'{{{{.State.Status}}}} {{{{index .Config.Labels "{_VERSION_LABEL}"}}}}'
+        proc = _docker("container", "inspect", "--format", fmt, self.name, check=False)
         if proc.returncode != 0:
             if "no such container" in proc.stderr.lower():
-                return None
+                return None, ""
             raise DockerError(f"docker inspect {self.name} failed: {proc.stderr.strip()}")
-        return proc.stdout.strip()
+        state, _, version = proc.stdout.strip().partition(" ")
+        return state, version
 
     def ensure_running(self) -> WakeResult:
         start = time.perf_counter()
-        state = self.status()
+        state, version = self._inspect()
+        if state is not None and version != _CONTAINER_VERSION:
+            # Created with older, weaker flags (e.g. as root): replace it.
+            self.remove()
+            state = None
         if state is None:
             self._create()
             kind = "created"
@@ -456,10 +470,20 @@ class DockerSandbox:
             "run", "--detach", "--init",
             "--name", self.name,
             "--label", "always-on-agent.conversation",
+            "--label", f"{_VERSION_LABEL}={_CONTAINER_VERSION}",
             "--network", self.network,
             "--memory", "1g",
             "--cpus", "1",
             "--pids-limit", "256",
+            # Commands run as the worker's own user, with no capabilities and no way to gain
+            # any (setuid binaries included). Files they create in the workspace belong to
+            # the worker's user on the host. The image is read-only; /tmp and the workspace
+            # are the writable places.
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--read-only",
+            "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m",
             "--volume", f"{self.root}:{CONTAINER_WORKDIR}",
             "--workdir", CONTAINER_WORKDIR,
             self.image,
