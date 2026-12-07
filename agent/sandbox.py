@@ -1,11 +1,13 @@
 """Sandboxes: where the agent runs commands and reads or writes files."""
 
+import errno
 import hashlib
 import os
 import platform
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -110,12 +112,10 @@ class LocalSandbox:
         return ExecResult(proc.returncode, stdout, stderr, _ms_since(start))
 
     def read_file(self, path: str) -> str:
-        return _confined(self.root, path).read_text(encoding="utf-8")
+        return _read_confined(self.root, path)
 
     def write_file(self, path: str, content: str) -> None:
-        target = _confined(self.root, path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        _write_confined(self.root, path, content)
 
     def edit_file(self, path: str, old: str, new: str) -> str:
         return _edit_confined(self.root, path, old, new)
@@ -134,12 +134,125 @@ class LocalSandbox:
         return answer.strip().lower() in {"y", "yes"}
 
 
-def _confined(root: Path, path: str) -> Path:
-    # resolve() follows symlinks and "..", so this also catches links that point out.
-    candidate = (root / path).resolve()
-    if not candidate.is_relative_to(root):
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_MAX_SYMLINKS = 40
+
+
+def _read_confined(root: Path, path: str) -> str:
+    with os.fdopen(_open_confined(root, path, os.O_RDONLY), encoding="utf-8") as f:
+        return f.read()
+
+
+def _write_confined(root: Path, path: str, content: str) -> None:
+    fd = _open_confined(root, path, os.O_WRONLY | os.O_CREAT, create_parents=True)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        # Truncate only now: the file was opened without O_TRUNC so its type could be checked first.
+        os.ftruncate(fd, 0)
+        f.write(content)
+
+
+def _open_confined(root: Path, path: str, flags: int, *, create_parents: bool = False) -> int:
+    """Open `path` inside `root` and return the file descriptor of a regular file.
+
+    Code in a sandbox can replace any directory in the workspace with a symlink at any
+    moment, so checking a resolved path and then opening it by name is a race. Instead,
+    every component is opened relative to the directory descriptor before it with
+    O_NOFOLLOW, and symlinks are followed by hand: a descriptor keeps pointing at the
+    directory it opened, whatever is renamed afterwards. `..` pops back to a descriptor
+    already held, so it can't climb above `root`.
+    """
+    parts = _relative_parts(root, path, path)
+    # Reject lexical escapes up front, even through directories that don't exist.
+    if os.path.normpath("/".join(parts) or ".").split("/")[0] == "..":
         raise PathOutsideSandboxError(f"path escapes sandbox root: {path}")
-    return candidate
+    stack = [os.open(root, _DIR_FLAGS)]
+    links = 0
+    try:
+        while parts:
+            name = parts.pop(0)
+            if name in ("", "."):
+                continue
+            if name == "..":
+                if len(stack) == 1:
+                    raise PathOutsideSandboxError(f"path escapes sandbox root: {path}")
+                os.close(stack.pop())
+                continue
+            last = not parts
+            try:
+                if last:
+                    _check_not_special(stack[-1], name, path)
+                    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o666, dir_fd=stack[-1])
+                    _check_regular(fd, path)
+                    return fd
+                stack.append(os.open(name, _DIR_FLAGS, dir_fd=stack[-1]))
+                continue
+            except FileNotFoundError:
+                if not (create_parents and not last):
+                    raise
+                try:
+                    os.mkdir(name, dir_fd=stack[-1])
+                except FileExistsError:
+                    # Created meanwhile; the retry opens (or follows) it. Bounded, so a
+                    # sandbox that keeps creating and deleting it can't spin us forever.
+                    links += 1
+                    if links > _MAX_SYMLINKS:
+                        raise
+                parts.insert(0, name)
+                continue
+            except OSError:
+                if not _is_symlink(stack[-1], name):
+                    raise
+            links += 1
+            if links > _MAX_SYMLINKS:
+                raise OSError(errno.ELOOP, "too many levels of symbolic links", path)
+            target = os.readlink(name, dir_fd=stack[-1])
+            if os.path.isabs(target):
+                while len(stack) > 1:
+                    os.close(stack.pop())
+            parts = _relative_parts(root, target, path) + parts
+        raise IsADirectoryError(errno.EISDIR, "is a directory", path)
+    finally:
+        for fd in stack:
+            os.close(fd)
+
+
+def _relative_parts(root: Path, path: str, original: str) -> list[str]:
+    """Components of `path` relative to `root`. Absolute paths must lie under root."""
+    if os.path.isabs(path):
+        prefix = str(root).rstrip("/") + "/"
+        if path.rstrip("/") == str(root):
+            return []
+        if not path.startswith(prefix):
+            raise PathOutsideSandboxError(f"path escapes sandbox root: {original}")
+        path = path[len(prefix):]
+    return path.split("/")
+
+
+def _is_symlink(dir_fd: int, name: str) -> bool:
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def _check_not_special(dir_fd: int, name: str, path: str) -> None:
+    # Opening a FIFO or device node can block or have side effects, so refuse before opening.
+    try:
+        mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return
+    if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+        raise OSError(errno.EINVAL, "not a regular file", path)
+
+
+def _check_regular(fd: int, path: str) -> None:
+    mode = os.fstat(fd).st_mode
+    if stat.S_ISREG(mode):
+        return
+    os.close(fd)
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(errno.EISDIR, "is a directory", path)
+    raise OSError(errno.EINVAL, "not a regular file", path)
 
 
 class EditError(ValueError):
@@ -149,9 +262,8 @@ class EditError(ValueError):
 def _edit_confined(root: Path, path: str, old: str, new: str) -> str:
     if not old:
         raise EditError("old text must not be empty; use write_file to create a file")
-    target = _confined(root, path)
-    updated, message = apply_edit(target.read_text(encoding="utf-8"), path, old, new)
-    target.write_text(updated, encoding="utf-8")
+    updated, message = apply_edit(_read_confined(root, path), path, old, new)
+    _write_confined(root, path, updated)
     return message
 
 
@@ -376,12 +488,10 @@ class DockerSandbox:
         return ExecResult(proc.returncode, proc.stdout, stderr, duration_ms)
 
     def read_file(self, path: str) -> str:
-        return _confined(self.root, path).read_text(encoding="utf-8")
+        return _read_confined(self.root, path)
 
     def write_file(self, path: str, content: str) -> None:
-        target = _confined(self.root, path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        _write_confined(self.root, path, content)
 
     def edit_file(self, path: str, old: str, new: str) -> str:
         return _edit_confined(self.root, path, old, new)
