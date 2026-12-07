@@ -32,7 +32,7 @@ from agent import config, db
 from agent.llm import AnthropicLLM
 from agent.loop import run
 from agent.firecracker import FIRECRACKER_HIBERNATE_MODES, FirecrackerSandbox
-from agent.sandbox import HIBERNATE_MODES, DockerSandbox, LocalSandbox, Sandbox
+from agent.sandbox import HIBERNATE_MODES, DockerSandbox, LocalSandbox, Sandbox, UnsafeNetworkError, check_network
 
 COMMANDS = ("run", "enqueue", "worker", "show", "web", "dev", "telegram")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -125,7 +125,21 @@ def _add_agent_options(p: argparse.ArgumentParser, default_sandbox: str) -> None
     )
 
 
+def _network_problem(args: argparse.Namespace) -> bool:
+    """Print why the Docker sandbox can't start with SANDBOX_NETWORK, and return True if it can't."""
+    if args.sandbox != "docker":
+        return False
+    try:
+        check_network(config.SANDBOX_NETWORK)
+    except UnsafeNetworkError as exc:
+        print(f"refusing to start: {exc}", file=sys.stderr)
+        return True
+    return False
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
+    if _network_problem(args):
+        return 2
     if not config.ANTHROPIC_API_KEY:
         print("ANTHROPIC_API_KEY is not set. Add it to .env.", file=sys.stderr)
         return 1
@@ -176,6 +190,8 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     # Imported here so `agent run` works without the database layer.
     from agent import worker
 
+    if _network_problem(args):
+        return 2
     if not config.ANTHROPIC_API_KEY:
         print("ANTHROPIC_API_KEY is not set. Add it to .env.", file=sys.stderr)
         return 1
