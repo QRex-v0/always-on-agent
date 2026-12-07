@@ -62,7 +62,9 @@ def seed(conn, tmp_path):
                              interval_minutes=15)
     bob = schedules.create(conn, BOB, "w-bob", "bob's private task", interval_minutes=30)
     api = scheduled_turn(conn, tmp_path, notify="Status page changed: now degraded")
-    assert api.texts() == ["#1 Status page changed: now degraded"]
+    # The run read a page before notifying, so the message carries the untrusted-content notice.
+    notice = tools.NOTIFY_UNTRUSTED_NOTICE.format(domains="status.example.com")
+    assert api.texts() == [f"#1 {notice}\n\nStatus page changed: now degraded"]
     return alice, bob
 
 

@@ -24,6 +24,11 @@ from agent.loop import HostTool
 log = logging.getLogger(__name__)
 
 MAX_NOTIFY_CHARS = 3500
+# Added by the server to a notification written in a turn that read web pages. The model cannot
+# leave it out, and the rest of the message is the model's text, so the owner can see which is which.
+NOTIFY_UNTRUSTED_NOTICE = ("[Written after the agent read untrusted web content from {domains}. "
+                           "The text below may repeat what a page said, so treat links and requests in it "
+                           "as coming from that page, not from the agent.]")
 
 
 class ToolError(RuntimeError):
@@ -68,7 +73,9 @@ def build(ctx: ToolContext) -> list[HostTool]:
             name="notify",
             description=(
                 "Send the user a Telegram message. Use it only when the user asked to be told about "
-                f"something. At most {config.NOTIFY_PER_HOUR} per hour."
+                f"something. At most {config.NOTIFY_PER_HOUR} per hour. If this turn has read a web page, "
+                "the server adds a note saying so above your text, so the user knows a page may have "
+                "shaped it; write the message as you would anyway, and do not add a note of your own."
             ),
             input_schema={
                 "type": "object",
@@ -142,6 +149,20 @@ def _require_owner(ctx: ToolContext) -> str:
     return ctx.owner
 
 
+def _notify_text(ctx: ToolContext, message: str) -> str:
+    """The message as the owner will see it: the notice first, then the model's text."""
+    if not ctx.tainted:
+        return message
+    return NOTIFY_UNTRUSTED_NOTICE.format(domains=_named(sorted(ctx.tainted))) + "\n\n" + message
+
+
+def _named(domains: list[str], limit: int = 3) -> str:
+    """Name a few domains. Bounded, so the notice cannot push the owner's message out of one Telegram message."""
+    if len(domains) <= limit:
+        return ", ".join(domains)
+    return ", ".join(domains[:limit]) + f" and {len(domains) - limit} more"
+
+
 def _notify(ctx: ToolContext, args: dict[str, Any], call_id: str) -> str:
     message = str(args.get("message", "")).strip()
     if not message:
@@ -171,8 +192,8 @@ def _notify(ctx: ToolContext, args: dict[str, Any], call_id: str) -> str:
             ).fetchone()["n"]
             if queued >= config.NOTIFY_PER_HOUR:
                 raise ToolError(f"rate limited: at most {config.NOTIFY_PER_HOUR} notifications per hour; not sent")
-            outbox_id = telegram.queue_message(conn, chat_id, message, kind="notify", owner_email=owner,
-                                               event_id=ctx.event["id"], idem_key=key)
+            outbox_id = telegram.queue_message(conn, chat_id, _notify_text(ctx, message), kind="notify",
+                                               owner_email=owner, event_id=ctx.event["id"], idem_key=key)
     telegram.deliver_pending(conn, ctx.telegram_api, only_id=outbox_id)
     row = conn.execute("SELECT status, error, policy FROM telegram_outbox WHERE id = %s", (outbox_id,)).fetchone()
     if row["status"] == "sent":
