@@ -315,10 +315,29 @@ def sanitize_conversation_id(conversation_id: str) -> str:
     return f"{cleaned}-{digest}"
 
 
+# Every Docker network other than "none" reaches the host's loopback services through
+# host.docker.internal (PostgreSQL with local trust auth, the web app, the Firecracker daemon),
+# plus the LAN and the internet. Docker has no egress filter to make another mode safe.
+SAFE_NETWORKS = ("none",)
+
+
+class UnsafeNetworkError(ValueError):
+    """SANDBOX_NETWORK names a Docker network the sandbox must not use."""
+
+
+def check_network(network: str) -> str:
+    if network not in SAFE_NETWORKS:
+        raise UnsafeNetworkError(
+            f"SANDBOX_NETWORK={network!r} is refused: a Docker sandbox with a network can reach the host's "
+            f"local services, the LAN, and the internet. Allowed: {', '.join(SAFE_NETWORKS)}."
+        )
+    return network
+
+
 class DockerSandbox:
     """One long-lived container per conversation, with the conversation's workspace bind-mounted at /workspace.
 
-    The container is the safety boundary: no network (by default), resource limits,
+    The container is the safety boundary: no network, resource limits,
     and no host environment, so commands run without an approval prompt.
     """
 
@@ -334,7 +353,7 @@ class DockerSandbox:
         slug = sanitize_conversation_id(conversation_id)
         self.name = f"aoa-{slug}"
         self.image = image or config.SANDBOX_IMAGE
-        self.network = network or config.SANDBOX_NETWORK
+        self.network = check_network(network or config.SANDBOX_NETWORK)
         self.root = (Path(workspaces_dir) / slug).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         # Outside the workspace, so commands in the container can't read or change it.

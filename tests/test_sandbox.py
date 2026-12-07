@@ -4,11 +4,14 @@ import time
 
 import pytest
 
+from agent import config
 from agent.sandbox import (
+    DockerSandbox,
     EditError,
     EnvironmentInfo,
     LocalSandbox,
     PathOutsideSandboxError,
+    UnsafeNetworkError,
     format_environment,
     parse_probe,
 )
@@ -210,3 +213,21 @@ def test_local_environment_describes_host(sandbox):
     assert f"- Working directory: {sandbox.root} " in block
     assert sandbox.environment() is block  # computed once
     assert len(block) < 600
+
+
+@pytest.mark.parametrize("network", ["bridge", "host", "default", "container:aoa-other", "aoa-custom", " none"])
+def test_docker_sandbox_refuses_networks_that_reach_the_host(tmp_path, network):
+    with pytest.raises(UnsafeNetworkError, match="SANDBOX_NETWORK"):
+        DockerSandbox("net-test", network=network, workspaces_dir=tmp_path / "workspaces")
+
+
+def test_docker_sandbox_refuses_an_unsafe_configured_network(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "SANDBOX_NETWORK", "bridge")
+    with pytest.raises(UnsafeNetworkError):
+        DockerSandbox("net-test", workspaces_dir=tmp_path / "workspaces")
+
+
+def test_docker_sandbox_accepts_no_network(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "SANDBOX_NETWORK", "none")
+    assert DockerSandbox("net-test", workspaces_dir=tmp_path / "workspaces").network == "none"
+    assert DockerSandbox("net-test", network="none", workspaces_dir=tmp_path / "workspaces").network == "none"

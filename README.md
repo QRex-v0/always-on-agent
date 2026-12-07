@@ -99,7 +99,7 @@ docker pull python:3.12-slim
 cp .env.example .env        # then set ANTHROPIC_API_KEY
 ```
 
-The other settings in `.env.example` have working defaults: `DATABASE_URL`, `TEST_DATABASE_URL`, `AGENT_MODEL` (`claude-sonnet-5-5`), `SANDBOX_IMAGE`, `SANDBOX_NETWORK` (`none`), and `SANDBOX_HIBERNATE` (`stop`). The schema is applied automatically by every command.
+The other settings in `.env.example` have working defaults: `DATABASE_URL`, `TEST_DATABASE_URL`, `AGENT_MODEL` (`claude-sonnet-5-5`), `SANDBOX_IMAGE`, `SANDBOX_NETWORK` (`none`, the only accepted value: any Docker network can reach the host's local services), and `SANDBOX_HIBERNATE` (`stop`). The schema is applied automatically by every command.
 
 ```sh
 uv run agent enqueue --conversation demo "create hello.py that prints hello, then run it"
