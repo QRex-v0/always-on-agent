@@ -20,6 +20,7 @@ from agent import budget, db, schedules, telegram
 
 APPROVAL_TTL_H = 24
 MAX_PENDING_PER_USER = 5
+TASK_QUOTE = "| "
 _CALLBACK_PREFIX = "sr"
 
 
@@ -107,12 +108,18 @@ def _conversation_label(conn: psycopg.Connection, conversation_id: str) -> str:
 
 
 def approval_text(conn: psycopg.Connection, row: dict[str, Any], event: dict[str, Any]) -> str:
+    """The Telegram message the owner decides on.
+
+    Everything the server knows comes first; the task, which the model wrote, comes last and quoted.
+    A task is free text up to schedules.MAX_TASK_CHARS, newlines included, so unquoted it could print
+    a second, innocuous-looking request above the real one. Quoted it cannot be mistaken for a field,
+    and if Telegram's length limit cuts the message, it cuts the task, not the facts.
+    """
     when = schedules.describe(row)
     if row["action"] == "create":
         lines = [f"Approve a new schedule? (request #{row['id']})", f"When: {when}"]
     else:
         lines = [f"Approve deleting schedule #{row['schedule_id']}? (request #{row['id']})", f"When: {when}"]
-    lines.append(f"Task: {row['task']}")
     if row["conversation_id"] is None:
         lines.append("Conversation: a new conversation for this schedule")
     else:
@@ -125,7 +132,16 @@ def approval_text(conn: psycopg.Connection, row: dict[str, Any], event: dict[str
         lines.append("Warning: requested in a turn that read untrusted content: " + ", ".join(row["tainted_domains"]))
     lines.append("")
     lines.append(f"Nothing changes unless you approve. No answer in {APPROVAL_TTL_H} h means rejected.")
+    lines.append("")
+    lines.append(f"Task, as the agent wrote it (each line quoted with {TASK_QUOTE.strip()}):")
+    lines.extend(quoted_task(row["task"]))
     return "\n".join(lines)
+
+
+def quoted_task(task: str) -> list[str]:
+    """The task as quoted lines. splitlines() also breaks on \r and the Unicode line separators,
+    so no rendered line of the task can start outside the quote."""
+    return [f"{TASK_QUOTE}{line}".rstrip() for line in str(task or "").splitlines()] or [f"{TASK_QUOTE}(empty)"]
 
 
 def handle_callback(conn: psycopg.Connection, query: dict[str, Any]) -> tuple[str, str | None]:
