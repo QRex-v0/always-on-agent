@@ -15,7 +15,7 @@ The work log, with the full timeline and every dead end, is in [firecracker-log.
 |---|---|
 | Host | Mac mini M4 Pro, 12 CPUs, 24 GB, macOS 27.2.1 |
 | Linux VM | Lima 2.3.0, `vmType: vz`, `nestedVirtualization: true`, Ubuntu 24.04 (kernel 6.8.0-147), 4 vCPU, 8 GiB ([firecracker/lima.yaml](../firecracker/lima.yaml)) |
-| Firecracker | v1.18.0 (aarch64 release binary), no jailer |
+| Firecracker | v1.18.0 (aarch64 release binary), each VM started by the v1.18.0 jailer |
 | Guest kernel | Firecracker CI `vmlinux-6.1.188` (build `20261202-5d68cf7f7993-0`) |
 | Guest rootfs | `docker export` of `python:3.12-slim` (`sha256:5b5fe805…`), the same image DockerSandbox uses, plus the guest agent |
 | Guest VM | 1 vCPU, 1024 MiB, rootfs read-only, 4 GiB sparse data disk, vsock, no network device |
@@ -67,19 +67,22 @@ The safety properties match DockerSandbox, with these differences:
 | Timeouts kill the whole tree | `cgroup.kill` on the command's cgroup. This also catches processes that left the process group with `setsid`, which `timeout -s KILL` (DockerSandbox) misses. | `test_timeout_kills_whole_process_tree` |
 | Durability | `sync()` after every command and file write, and before every snapshot | `test_writes_survive_a_crash_after_restore` |
 | Isolation | One VM, disk, and vsock per conversation. Clones of the template get different RNG output. | `test_conversations_are_isolated` |
+| Jail (if Firecracker itself is escaped) | The jailer starts each Firecracker as its own UID/GID (from 200000), in a chroot holding only that VM's files, its own mount namespace, a cgroup (`memory.max` = guest RAM + 256 MiB, `pids.max` = 64), and the network namespace `aoa-fc-vms`, whose only device is a loopback that is left down. The daemon runs as root; `/var/lib/aoa-fc` and `/etc/aoa-fc/token` are root-only. The escaped UID has no sudo, can't read the token or other VMs' disks and snapshots, and can't connect to the internet, the Lima host, metadata, or the daemon port. | `test_vms_are_jailed` |
 
 ## Reproduce
 
 ```sh
 brew install lima                  # 2.3.0; no sudo needed on the Mac
 firecracker/setup.sh               # creates/starts the Lima VM, then installs everything inside it (~3 min first time)
-uv run pytest tests/test_firecracker_sandbox.py      # 14 tests; they skip if the daemon is unreachable
+uv run pytest tests/test_firecracker_sandbox.py      # 15 tests; they skip if the daemon is unreachable
 uv run python scripts/fc_break_it.py                 # remove each protection, expect its test to fail
 uv run python scripts/bench_firecracker.py --cycles 20 [--hold-mib 256]
 uv run agent enqueue --conversation fc-demo "create fib.py ..." && uv run agent worker --once --sandbox firecracker
 ```
 
-`setup.sh` is safe to rerun. Inside the VM it uses `sudo` only to install files under `/opt/aoa-fc` and `/etc/aoa-fc` and to manage the `aoa-fcd` systemd unit. The unit sets THP to `always` and gives `/dev/userfaultfd` to group `kvm`. Firecracker runs as the Lima user (group `kvm`), not root.
+`setup.sh` is safe to rerun. Inside the VM it uses `sudo` to install files under `/opt/aoa-fc` and `/etc/aoa-fc` and to manage the `aoa-fcd` systemd unit. The unit runs the daemon as root (the jailer needs it), sets THP to `always`, and creates the `aoa-fc-vms` network namespace. Firecracker runs as a per-VM UID under the jailer, never as the Lima user. The daemon keeps each VM's chroot in `/var/lib/aoa-fc/vms/<conversation>/jail/firecracker/vm<uid>/root` and hard-links the kernel and rootfs into it, so `/opt` and `/var/lib` must be on the same filesystem (otherwise it copies them).
+
+Upgrading from a daemon without the jailer: `setup-vm.sh` stops the old, unjailed Firecracker processes. On its next use, each existing VM's disk moves into its chroot and the VM cold-boots from it (wake kind `booted`). Files are kept, but running processes are lost, because the old snapshot recorded paths outside any chroot. That snapshot is kept as `snapshot.*.pre-jailer`.
 
 ## Results
 
@@ -162,7 +165,8 @@ GNU `sed -i` worked on the first try, because the Environment block from the pro
 ## Limitations
 
 - **macOS only through Lima.** The Mac talks to the daemon through a TCP port forward with a shared token in `data/firecracker/token` (mode 600). Like `.env`, a `--sandbox local` shell command could read it.
-- **No jailer.** Firecracker runs with its default seccomp filters as an unprivileged user in group `kvm`, but without the jailer's chroot, namespaces, and cgroups. The Lima VM is the outer boundary.
+- **The Lima VM itself keeps full outbound network, and the Lima user keeps passwordless sudo.** Nothing untrusted runs there any more: Firecracker runs jailed in a network namespace without a route, under its own UID. The Lima user (the Mac user, through `limactl shell`) needs sudo for `setup.sh`. Locking down the Lima VM's own egress would also break `setup.sh`'s downloads.
+- **The daemon runs as root** in the Lima VM, because the jailer needs root. It is reachable only through the token-protected port on 127.0.0.1.
 - **Disk grows without bound.** Each conversation keeps a data disk and, while asleep, a snapshot (about 70–330 MiB in these runs). Only `remove` deletes them.
 - **No network option.** DockerSandbox's `SANDBOX_NETWORK` has no Firecracker equivalent yet (it would need a tap device and NAT in the Lima VM).
 - **Commands run as root in the guest.** That matches Docker, but a command could kill the guest agent's server (PID 1 restarts it) or remount filesystems inside its own VM.

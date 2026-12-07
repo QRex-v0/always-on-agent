@@ -3,7 +3,10 @@
 Each test boots its own microVM(s) and removes them afterwards.
 """
 
+import json
 import os
+import shutil
+import subprocess
 import time
 import uuid
 
@@ -66,6 +69,79 @@ def test_conversations_are_isolated(make_vm):
     random_a = a.exec("cat /proc/sys/kernel/random/uuid; head -c 16 /dev/urandom | od -An -tx1").stdout
     random_b = b.exec("cat /proc/sys/kernel/random/uuid; head -c 16 /dev/urandom | od -An -tx1").stdout
     assert random_a != random_b
+
+
+# Runs in the Lima VM as root. For each Firecracker PID it reports what the process is
+# confined to, then acts as the first VM's UID, in that VM's network namespace, the way
+# code that escaped Firecracker would.
+_JAIL_PROBE = r"""
+import json, os, subprocess, sys
+
+def ns(pid, kind):
+    return os.readlink(f"/proc/{pid}/ns/{kind}")
+
+def uid(pid):
+    return int(next(l for l in open(f"/proc/{pid}/status") if l.startswith("Uid:")).split()[1])
+
+def as_vm(pid, argv, netns=False):
+    cmd = (["nsenter", "-t", str(pid), "-n"] if netns else []) + [
+        "setpriv", "--reuid", str(uid(pid)), "--regid", str(uid(pid)), "--clear-groups", "--", *argv]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+
+pids = [int(p) for p in sys.argv[1:]]
+gateway = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True).stdout.split()[2]
+connect = '''
+import socket, sys
+for target in sys.argv[1:]:
+    host, port = target.rsplit(":", 1)
+    try:
+        socket.create_connection((host, int(port)), 3).close()
+        print(host, "connected")
+    except OSError as exc:
+        print(host, type(exc).__name__)
+'''
+targets = ["1.1.1.1:443", f"{gateway}:22", "169.254.169.254:80", "127.0.0.1:7781"]
+first = pids[0]
+print(json.dumps({
+    "host": {"mnt": ns(1, "mnt"), "net": ns(1, "net"), "lima_uid": int(os.environ["SUDO_UID"])},
+    "vms": [{"uid": uid(p), "mnt": ns(p, "mnt"), "net": ns(p, "net"), "root": sorted(os.listdir(f"/proc/{p}/root"))}
+            for p in pids],
+    "sudo": as_vm(first, ["sudo", "-n", "true"]).returncode,
+    "token": as_vm(first, ["cat", "/etc/aoa-fc/token"]).returncode,
+    "state": as_vm(first, ["ls", "/var/lib/aoa-fc/vms"]).returncode,
+    "net": as_vm(first, ["python3", "-c", connect, *targets], netns=True).stdout.splitlines(),
+}))
+"""
+
+
+@pytest.mark.skipif(shutil.which("limactl") is None, reason="needs limactl to look inside the Lima VM")
+def test_vms_are_jailed(make_vm):
+    """A Firecracker escape must not land as the Lima user: per-VM UID, chroot, and no network."""
+    a, b = make_vm("jail-a"), make_vm("jail-b")
+    a.ensure_running()
+    b.ensure_running()
+    pids = [str(a.stats()["pid"]), str(b.stats()["pid"])]
+    vm = os.environ.get("AOA_FC_VM", "aoa-fc")
+    proc = subprocess.run(
+        ["limactl", "shell", vm, "--", "sudo", "python3", "-", *pids],
+        input=_JAIL_PROBE, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    host, vms = report["host"], report["vms"]
+
+    uids = [v["uid"] for v in vms]
+    assert len(set(uids)) == 2, f"VMs share a UID: {uids}"
+    assert host["lima_uid"] not in uids and 0 not in uids
+    for v in vms:
+        assert v["mnt"] != host["mnt"]  # the jailer's own mount namespace and chroot
+        assert v["net"] != host["net"]
+        assert not {"etc", "home", "usr", "var"} & set(v["root"]), v["root"]
+    assert report["sudo"] != 0
+    assert report["token"] != 0
+    assert report["state"] != 0  # other VMs' disks and snapshots
+    assert len(report["net"]) == 4
+    assert not [line for line in report["net"] if line.endswith("connected")], report["net"]
 
 
 def test_no_secrets_in_guest(make_vm, monkeypatch):
